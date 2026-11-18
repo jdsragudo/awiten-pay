@@ -1,4 +1,10 @@
-import { ECONOMICS_SCALE, VIAJERO_TRUCK_PRESETS } from '../../shared/src/index.js';
+import {
+  CROP_KINETICS_LIBRARY,
+  DEFAULT_TREASURY_POLICY,
+  ECONOMICS_SCALE,
+  SETTLEMENT_ASSETS,
+  VIAJERO_TRUCK_PRESETS,
+} from '../../shared/src/index.js';
 
 /**
  * AWITEN-Pay 3-Layer Autonomous Decision Engine
@@ -35,12 +41,13 @@ export class DecisionEngine {
   }
 
   /**
-   * Compute Arrhenius respiratory heat generation (mW/kg) with Q10 = 2.15
+   * Compute Arrhenius respiratory heat generation (mW/kg) with crop Q10 (default 2.15)
+   * and base respiration rate at 10C (default 28.0 mW/kg)
    */
-  computeRespirationHeat(tempC) {
-    const baseRateAt10C = 28.0;
-    const q10 = 2.15;
-    return Math.round(baseRateAt10C * Math.pow(q10, (tempC - 10) / 10));
+  computeRespirationHeat(tempC, q10 = 2.15, baseRespMwPerKg = 28.0) {
+    const baseRateAt10C = Number(baseRespMwPerKg) || 28.0;
+    const effectiveQ10 = Number(q10) || 2.15;
+    return Math.round(baseRateAt10C * Math.pow(effectiveQ10, (tempC - 10) / 10));
   }
 
   /**
@@ -64,11 +71,18 @@ export class DecisionEngine {
   /**
    * Derive telemetry values for a given route hour and truck preset if raw sensors are omitted
    */
-  deriveTelemetryAtHour(hourValue, presetId = 'bgt402') {
+  deriveTelemetryAtHour(hourValue, presetId = 'bgt402', cropId = null) {
     const h = Number(hourValue ?? 4.5);
     const preset = VIAJERO_TRUCK_PRESETS[presetId] || VIAJERO_TRUCK_PRESETS.bgt402;
+    const cropProfile =
+      cropId && CROP_KINETICS_LIBRARY[cropId] ? CROP_KINETICS_LIBRARY[cropId] : null;
+    const decayMultiplier = cropProfile ? cropProfile.decayMultiplier : preset.decayMultiplier;
 
-    if (preset.id === 'bgt402' && Math.abs(h - 4.5) < 0.05) {
+    if (
+      preset.id === 'bgt402' &&
+      Math.abs(h - 4.5) < 0.05 &&
+      (!cropProfile || cropProfile.id === 'scorpio_cabbage')
+    ) {
       return {
         presetId: preset.id,
         hour: 4.5,
@@ -87,7 +101,7 @@ export class DecisionEngine {
       preset.baseRH - (preset.baseRH - preset.minRH) * thermalRamp
     );
     const freshness = Number(
-      Math.max(18.0, 96.0 - h * 7.45 * preset.decayMultiplier).toFixed(1)
+      Math.max(18.0, 96.0 - h * 7.45 * decayMultiplier).toFixed(1)
     );
 
     return {
@@ -125,14 +139,22 @@ export class DecisionEngine {
   /**
    * Layer 2: Expected-Value (EV) Economic Solver
    */
-  evaluateEconomics({ freshness, decayVelocity, etaManilaHours, offerPricePhpPerKg = 32.0, tonnageKg = 8000 }) {
+  evaluateEconomics({
+    freshness,
+    decayVelocity,
+    etaManilaHours,
+    offerPricePhpPerKg = 32.0,
+    tonnageKg = 8000,
+    normalPricePhpPerKg = ECONOMICS_SCALE.normalPricePhpPerKg,
+    settlementAsset = 'XLM',
+  }) {
     const projectedManilaFreshness = Number(
       Math.max(0, freshness - decayVelocity * etaManilaHours).toFixed(1)
     );
 
     const evManilaPhp =
       projectedManilaFreshness >= 70
-        ? Math.round(tonnageKg * ECONOMICS_SCALE.normalPricePhpPerKg)
+        ? Math.round(tonnageKg * normalPricePhpPerKg)
         : ECONOMICS_SCALE.manilaCollapseNetPhp;
 
     const grossDivertPhp = Math.round(tonnageKg * offerPricePhpPerKg);
@@ -141,8 +163,23 @@ export class DecisionEngine {
     const evDivertNetPhp = grossDivertPhp - awitenFeePhp - driverAdvancePhp;
     const deltaEvPhp = evDivertNetPhp - evManilaPhp;
 
+    const normalizedAsset = String(settlementAsset || 'XLM').toUpperCase();
+    const activeSettlementAsset = SETTLEMENT_ASSETS[normalizedAsset]
+      ? normalizedAsset
+      : 'XLM';
+
+    const settlementAssetQuotes = {};
+    for (const [code, asset] of Object.entries(SETTLEMENT_ASSETS)) {
+      settlementAssetQuotes[code] = {
+        gross: (grossDivertPhp / asset.phpPerUnit).toFixed(2),
+        netCoop: (evDivertNetPhp / asset.phpPerUnit).toFixed(2),
+        deltaEv: (deltaEvPhp / asset.phpPerUnit).toFixed(2),
+      };
+    }
+
     return {
       tonnageKg,
+      normalPricePhpPerKg,
       offerPricePhpPerKg,
       projectedManilaFreshness,
       evManilaPhp,
@@ -156,6 +193,216 @@ export class DecisionEngine {
         offerPricePhpPerKg <= 15 ? '4.50' : ECONOMICS_SCALE.driverAdvanceXlm,
       coopNetPayoutXlm: (evDivertNetPhp / ECONOMICS_SCALE.phpPerXlm).toFixed(2),
       deltaEvXlm: (deltaEvPhp / ECONOMICS_SCALE.phpPerXlm).toFixed(2),
+      settlementAsset: activeSettlementAsset,
+      settlementAssetQuotes,
+    };
+  }
+
+  /**
+   * Horizon 3: Co-op Multi-Sig Treasury Guardrail Evaluator
+   */
+  evaluateTreasuryGuardrail({
+    offerPricePhpPerKg,
+    floorPricePhpPerKg = 32.0,
+    driverAdvanceXlm = 6.5,
+    policy = DEFAULT_TREASURY_POLICY,
+    treasurerApproved = false,
+  } = {}) {
+    const effectivePolicy = { ...DEFAULT_TREASURY_POLICY, ...(policy || {}) };
+    const offer = Number(offerPricePhpPerKg);
+    const floor = Number(floorPricePhpPerKg);
+    const advanceXlm = Number(driverAdvanceXlm);
+
+    if (!Number.isFinite(offer) || offer < 0) {
+      throw new RangeError('offerPricePhpPerKg must be a non-negative finite number');
+    }
+    if (!Number.isFinite(floor) || floor <= 0) {
+      throw new RangeError('floorPricePhpPerKg must be a positive finite number');
+    }
+    if (!Number.isFinite(advanceXlm) || advanceXlm < 0) {
+      throw new RangeError('driverAdvanceXlm must be a non-negative finite number');
+    }
+
+    const floorRatio = Number((offer / floor).toFixed(4));
+    const floorBelowThreshold = floorRatio < effectivePolicy.minAutoApproveFloorRatio;
+    const advanceExceedsCap = advanceXlm > effectivePolicy.maxSingleTripXlm;
+
+    if ((floorBelowThreshold || advanceExceedsCap) && !treasurerApproved) {
+      const triggers = [];
+      if (floorBelowThreshold) {
+        triggers.push(
+          `offer floorRatio ${floorRatio} < ${effectivePolicy.minAutoApproveFloorRatio}`
+        );
+      }
+      if (advanceExceedsCap) {
+        triggers.push(
+          `driverAdvance ${advanceXlm} XLM > ${effectivePolicy.maxSingleTripXlm} XLM cap`
+        );
+      }
+      return {
+        allowed: false,
+        status: 'COOP_TREASURER_COSIGN_REQUIRED',
+        floorRatio,
+        driverAdvanceXlm: advanceXlm,
+        coSignersRequired: effectivePolicy.coSignersRequired,
+        treasurerRole: effectivePolicy.treasurerRole,
+        reason: `Blocked auto-execution (${triggers.join('; ')}); requires ${effectivePolicy.coSignersRequired} co-signers under ${effectivePolicy.treasurerRole}.`,
+      };
+    }
+
+    return {
+      allowed: true,
+      status: treasurerApproved
+        ? 'COSIGNED_BY_TREASURER'
+        : 'AUTO_APPROVED_WITHIN_POLICY',
+      floorRatio,
+      driverAdvanceXlm: advanceXlm,
+      coSignersRequired: effectivePolicy.coSignersRequired,
+      treasurerRole: effectivePolicy.treasurerRole,
+      reason: treasurerApproved
+        ? `Approved by ${effectivePolicy.treasurerRole} (${effectivePolicy.coSignersRequired} co-signers) for floorRatio=${floorRatio}, advance=${advanceXlm} XLM.`
+        : `Auto-approved within ${effectivePolicy.treasurerRole} policy (floorRatio=${floorRatio} >= ${effectivePolicy.minAutoApproveFloorRatio}, advance=${advanceXlm} XLM <= ${effectivePolicy.maxSingleTripXlm} XLM).`,
+    };
+  }
+
+  /**
+   * Horizon 3/4: Weighbridge Pro-Rata Settlement & Bawas Shrinkage Detector
+   */
+  computeWeighbridgeSettlement({
+    manifestTonnageKg = 8000,
+    actualWeighbridgeKg = 8000,
+    pricePhpPerKg = 32.0,
+    driverAdvancePhp = 6500,
+    feeRate = 0.045,
+    policy = DEFAULT_TREASURY_POLICY,
+  } = {}) {
+    const effectivePolicy = { ...DEFAULT_TREASURY_POLICY, ...(policy || {}) };
+    const manifestKg = Number(manifestTonnageKg);
+    const rawActualKg = Number(actualWeighbridgeKg);
+    const unitPrice = Number(pricePhpPerKg);
+    const advancePhp = Number(driverAdvancePhp);
+    const effectiveFeeRate = Number(feeRate);
+
+    if (!Number.isFinite(manifestKg) || manifestKg <= 0) {
+      throw new RangeError('manifestTonnageKg must be a positive finite number');
+    }
+    if (!Number.isFinite(rawActualKg) || rawActualKg <= 0) {
+      throw new RangeError('actualWeighbridgeKg must be a positive finite number');
+    }
+    if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+      throw new RangeError('pricePhpPerKg must be a non-negative finite number');
+    }
+    if (!Number.isFinite(advancePhp) || advancePhp < 0) {
+      throw new RangeError('driverAdvancePhp must be a non-negative finite number');
+    }
+    if (!Number.isFinite(effectiveFeeRate) || effectiveFeeRate < 0 || effectiveFeeRate >= 1) {
+      throw new RangeError('feeRate must be a finite number in [0, 1)');
+    }
+
+    const clampedActualKg = Number(
+      Math.min(manifestKg, Math.max(0, rawActualKg)).toFixed(1)
+    );
+    const shrinkageKg = Number(Math.max(0, manifestKg - clampedActualKg).toFixed(1));
+    const shrinkagePct = Number(((shrinkageKg / manifestKg) * 100).toFixed(2));
+
+    let status = 'VERIFIED_NORMAL_SHRINKAGE';
+    if (shrinkagePct > effectivePolicy.fraudAlertShrinkagePct) {
+      status = 'BAWAS_WEIGHT_DISCREPANCY_ALERT';
+    } else if (shrinkagePct > effectivePolicy.maxShrinkageTolerancePct) {
+      status = 'WARN_ELEVATED_SHRINKAGE';
+    }
+
+    const grossPhp = Math.round(clampedActualKg * unitPrice);
+    const awitenFeePhp = Math.round(grossPhp * effectiveFeeRate);
+    const netCoopPhp = Math.max(0, grossPhp - awitenFeePhp - advancePhp);
+
+    return {
+      manifestTonnageKg: manifestKg,
+      actualWeighbridgeKg: clampedActualKg,
+      shrinkageKg,
+      shrinkagePct,
+      status,
+      pricePhpPerKg: unitPrice,
+      feeRate: effectiveFeeRate,
+      driverAdvancePhp: advancePhp,
+      grossPhp,
+      awitenFeePhp,
+      netCoopPhp,
+      grossXlm: (grossPhp / SETTLEMENT_ASSETS.XLM.phpPerUnit).toFixed(2),
+      awitenFeeXlm: (awitenFeePhp / SETTLEMENT_ASSETS.XLM.phpPerUnit).toFixed(2),
+      netCoopXlm: (netCoopPhp / SETTLEMENT_ASSETS.XLM.phpPerUnit).toFixed(2),
+      netCoopUsdc: (netCoopPhp / SETTLEMENT_ASSETS.USDC.phpPerUnit).toFixed(2),
+      netCoopPhpx: (netCoopPhp / SETTLEMENT_ASSETS.PHPX.phpPerUnit).toFixed(2),
+    };
+  }
+
+  /**
+   * Horizon 4: Parametric Weather & Highway Closure Insurance Quoter
+   */
+  computeParametricInsuranceQuote({
+    tonnageKg = 8000,
+    normalPricePhpPerKg = 45.0,
+    tempC = 34.2,
+    rulHours = 1.5,
+    etaManilaHours = 8.5,
+    highwayClosureHours = 0,
+  } = {}) {
+    const tKg = Number(tonnageKg);
+    const nPrice = Number(normalPricePhpPerKg);
+    const tC = Number(tempC);
+    const rul = Number(rulHours);
+    const eta = Number(etaManilaHours);
+    const closure = Number(highwayClosureHours);
+
+    if (!Number.isFinite(tKg) || tKg <= 0) {
+      throw new RangeError('tonnageKg must be a positive finite number');
+    }
+    if (!Number.isFinite(nPrice) || nPrice < 0) {
+      throw new RangeError('normalPricePhpPerKg must be a non-negative finite number');
+    }
+    if (!Number.isFinite(tC)) {
+      throw new RangeError('tempC must be a finite number');
+    }
+    if (!Number.isFinite(rul) || rul < 0) {
+      throw new RangeError('rulHours must be a non-negative finite number');
+    }
+    if (!Number.isFinite(eta) || eta < 0) {
+      throw new RangeError('etaManilaHours must be a non-negative finite number');
+    }
+    if (!Number.isFinite(closure) || closure < 0) {
+      throw new RangeError('highwayClosureHours must be a non-negative finite number');
+    }
+
+    const insuredCargoValuePhp = Math.round(tKg * nPrice);
+    const thermalDegreeHourStress = Number(
+      Math.max(0, (tC - 25.0) * Math.max(1, eta - rul)).toFixed(2)
+    );
+    const premiumRatePct = Number(
+      Math.min(6.5, 2.2 + Math.max(0, tC - 30) * 0.15).toFixed(2)
+    );
+    const premiumPhp = Math.round(insuredCargoValuePhp * (premiumRatePct / 100));
+    const deductiblePhp = Math.round(insuredCargoValuePhp * 0.10);
+    const payoutTriggered = Boolean(
+      (closure >= 6 && rul < 1.0) ||
+        (closure >= 6 && thermalDegreeHourStress >= 120) ||
+        thermalDegreeHourStress >= 150
+    );
+    const parametricPayoutPhp = payoutTriggered
+      ? Math.round(insuredCargoValuePhp * 0.45)
+      : 0;
+
+    return {
+      insuredCargoValuePhp,
+      thermalDegreeHourStress,
+      premiumRatePct,
+      premiumPhp,
+      deductiblePhp,
+      highwayClosureHours: closure,
+      payoutTriggered,
+      parametricPayoutPhp,
+      triggerStatus: payoutTriggered
+        ? 'PARAMETRIC_CLOSURE_PAYOUT_TRIGGERED'
+        : 'POLICY_ACTIVE_MONITORING',
     };
   }
 
@@ -164,18 +411,42 @@ export class DecisionEngine {
    */
   evaluate(input = {}) {
     const presetId = input.presetId || input.preset || 'bgt402';
-    const derived = this.deriveTelemetryAtHour(input.hour ?? 4.5, presetId);
+    const preset = VIAJERO_TRUCK_PRESETS[presetId] || VIAJERO_TRUCK_PRESETS.bgt402;
+    const cropProfile =
+      input.cropId && CROP_KINETICS_LIBRARY[input.cropId]
+        ? CROP_KINETICS_LIBRARY[input.cropId]
+        : null;
+    const derived = this.deriveTelemetryAtHour(
+      input.hour ?? preset.defaultHour ?? 4.5,
+      presetId,
+      cropProfile?.id || null
+    );
 
     const hour = Number(input.hour ?? derived.hour);
     const tempC = Number(input.tempC ?? input.temp ?? derived.tempC);
     const rhPercent = Number(input.rhPercent ?? input.rh ?? derived.rhPercent);
     const freshness = Number(input.freshness ?? derived.freshness);
-    const offerPricePhpPerKg = Number(input.offerPricePhpPerKg ?? 32.0);
-    const tonnageKg = Number(input.tonnageKg ?? 8000);
+    const q10 = Number(input.q10 ?? cropProfile?.q10 ?? preset.q10 ?? 2.15);
+    const baseRespMwPerKg = Number(
+      input.baseRespMwPerKg ?? cropProfile?.baseRespMwPerKg ?? 28.0
+    );
+    const normalPricePhpPerKg = Number(
+      input.normalPricePhpPerKg ??
+        cropProfile?.normalPricePhpPerKg ??
+        preset.normalPricePhpPerKg ??
+        ECONOMICS_SCALE.normalPricePhpPerKg
+    );
+    const offerPricePhpPerKg = Number(
+      input.offerPricePhpPerKg ??
+        cropProfile?.divertPricePhpPerKg ??
+        preset.divertPricePhpPerKg ??
+        32.0
+    );
+    const tonnageKg = Number(input.tonnageKg ?? preset.tonnageKg ?? 8000);
 
     // Layer 1: Biophysical Telemetry & Arrhenius RUL
     const vpd = this.computeVPD(tempC, rhPercent);
-    const respirationMwPerKg = this.computeRespirationHeat(tempC);
+    const respirationMwPerKg = this.computeRespirationHeat(tempC, q10, baseRespMwPerKg);
     const { decayVelocity, rulHours } = this.computeRUL(freshness, tempC);
     const etaManilaHours = Number(Math.max(0, this.totalRouteHours - hour).toFixed(1));
     const shap = this.computeShapAttribution(hour, tempC, vpd);
@@ -196,6 +467,8 @@ export class DecisionEngine {
       etaManilaHours,
       offerPricePhpPerKg,
       tonnageKg,
+      normalPricePhpPerKg,
+      settlementAsset: input.settlementAsset,
     });
 
     // Layer 3: Autonomous On-Chain Action Triggers
@@ -255,6 +528,7 @@ export class DecisionEngine {
     return {
       timestamp: new Date().toISOString(),
       presetId,
+      ...(cropProfile ? { cropProfile } : {}),
       telemetry: {
         hour,
         tempC,

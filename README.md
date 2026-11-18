@@ -64,7 +64,7 @@ Without **`AWITEN-Pay` (`LIQUIDATE`)**, knowing the vegetables are about to rot 
 
 ---
 
-## 5. How AWITEN-Pay Agent Works
+## 5. How Your Agent Works
 The `AWITEN-Pay` autonomous agent (`packages/agent/src/decision-engine.js` + `noir-service.js`) runs a deterministic **3-Layer Biophysical & Economic Loop** on every telemetry frame emitted by the clip-on sensor pod (`BGT-402-POD-ESP32S3`):
 
 ### Layer 1: Biophysical Telemetry & Arrhenius RUL Evaluator
@@ -104,6 +104,13 @@ A slide-up bottom drawer HUD (`AWITEN Clearinghouse Agent — Live Terminal`) st
 - `[SIGN & DISBURSE]`: Cryptographic signing and Soroban escrow disbursement of driver diversion advance funds.
 - `[LIQUIDATE & ESCROW]`: Creation of regional processor Velo Checkout sessions and HMAC webhook verification.
 - `[UNWIND & SETTLE]`: Original buyer escrow defunding, dual hardware NFC verification, and cooperative net settlement.
+
+### Horizon 1 QoL & Multi-Crop Clearinghouse Workflows
+1. **Multi-Crop Fleet Switcher (`packages/shared/src/index.js`, `apps/web/js/simulator.js`):** Switch between `BGT-402` (`8,000 kg` Scorpio Head Cabbage, $Q_{10}=2.15$), `BGT-118` (`6,500 kg` Wombok, $Q_{10}=2.30$), and `NVT-309` (`9,000 kg` Highland Carrots, $Q_{10}=1.85$). `DecisionEngine.evaluate()` dynamically applies each preset's tonnage, $Q_{10}$, and floor pricing while preserving live TreeSHAP spoilage attribution bars, Farmer Firewall status badges, and 5-stage pipeline highlighting (`STAGE_1`–`STAGE_5`).
+2. **Live Sensor Override & Attested Telemetry Ingestion (`POST /api/agent/ingest-telemetry`):** Dispatchers can inject custom `Temp (°C)` (`#customTempInput`) and `RH (%)` (`#customRhInput`) frames from Portal #1, or field pods can post HMAC-SHA256 signed frames (`generateHardwareProof` / `verifyHardwareProof`). Verified frames set `hardwareVerified: true` and append `[PERCEIVE]` entries; invalid signatures return HTTP `400`.
+3. **4-Tier & Sealed-Bid Broker Checkout (`apps/web/js/modal.js`):** Portal #2 exposes all 4 `RESCUE_OFF_TAKERS` tiers (`Bulacan Food Dehydrator`, `Urdaneta Sealed Bid Broker`, `DTI e-Kadiwa / LGU Feeding Hub`, `Central Luzon Feed Mill`) alongside live sealed-bid placement (`#bidPriceInput`, `#bidHubSelect`, `#brokerBidLedgerBody`) synced directly to Velo Checkout pricing.
+4. **Persistent Corridor Partners (`GET /api/partners`, `POST /api/partners`):** On-load hydration and server-backed partner registration in the landing page Corridor Network form, returning HTTP `201` for valid entries and HTTP `400` when required fields are empty.
+5. **PNS/BAFS 19:2018 Audit & Settlement Certificate Export (`GET /api/agent/audit-report`):** Export full telemetry, evaluation, Velo webhook, and Stellar Testnet ledger proof certificates from Portal #1 (`exportTelemetryReport`) and Portal #3's settlement card (`downloadDriverSettlementCertificate`).
 
 ---
 
@@ -276,17 +283,21 @@ All required keys are documented in [`env.template`](./env.template):
 
 ## 12. How to Test the Flow
 1. **Launch or Visit the App & Connect Wallet:** Open the live deployed site at [`https://awiten-pay.onrender.com`](https://awiten-pay.onrender.com) (or run locally via `npm start` at `http://localhost:3001`). Connect your Stellar Testnet wallet using the `<velo-wallet>` widget (`Connect Wallet` / `Velo Wallet` button) in the upper-right corner before executing on-chain actions. Use the top **Instant 3-Portal Switcher Bar** to jump between portals in 1 click.
-2. **Autonomous Agent Mode & Zero-Click Liquidation:**
-   - In Portal #1 (`1. Dispatcher (Co-op Fleet Console)`), make sure **Autonomous Agent Mode** (`#autonomousAgentToggle`) is checked.
-   - Scrub the route timeline to `3.0h (26.4°C)`: The agent intercepts HTTP 402, queries `/api/x402/route-weather-oracle`, pays `1.00 XLM` on-chain, and streams `[PERCEIVE]` logs to the Live Terminal HUD.
-   - Scrub to `4.5h Divert Window (34.2°C)`: The agent perceives biophysical distress, reasons $\Delta\text{EV} = +\text{₱117,980}$, disburses `6.50 XLM` driver fuel advance, unwinds `36.00 XLM` original buyer escrow, and creates a `25.60 XLM` Velo checkout session—all without popup confirmation modals.
-   - Click the bottom drawer header **`AWITEN Clearinghouse Agent — Live Terminal`** to inspect the live streaming log stream across all 5 operational stages.
-3. **Portal #2 (`2. Buyer Bid (Bulacan Processor Terminal)`):**
-   - Click **`Lock Floor via Velo Checkout`** to create a `25.60 XLM` (`₱256,000` floor) Velo Checkout Session via `@carts1024/velo-sdk`.
-   - Click **`Simulate Verified Webhook`** to sign a real `payment.succeeded` event with `x-velo-signature` and verify it through `Velo.webhooks.verify()`.
-4. **Portal #3 (`3. Driver App (Viajero Mobile Companion)`):**
-   - Verify that Mang Ramon's **Noir Driver Trip Wallet** shows **`+6.50 XLM` (`₱6,500 PHP Eq.` Toll & Diesel)** with a clickable Stellar Expert transaction hash and that the **Velo Buyer Escrow** badge reads **`LOCKED_PAID (Buyer Escrow Locked via Velo)`**.
-   - Tap the pulsing **`Tap Bulacan Dock NFC Terminal (BGT-402-POD)`** button. The server verifies **Dual Hardware Attestation** (`BGT-402-POD-ESP32S3` truck pod + `BULACAN-DOCK3-NFC-TERMINAL` dock terminal), releases **`23.80 XLM` (`₱237,980` net)** from `payment_escrow` to the Benguet Co-op, deducts `1.15 XLM` clearing fee, and completes on-chain settlement.
+2. **Portal #1 (`Dispatcher Fleet Console`) — Multi-Crop Presets, Sensor Override, Dead-Zone Replay & Guardrails:**
+   - Switch active vehicles (`BGT-402 · 8t Cabbage`, `BGT-118 · 6.5t Wombok`, `NVT-309 · 9t Carrots`) via `switchTruckPreset` pills or `#truckSelect`, or pick any of the **6 PNS/BAFS crop kinetics profiles** (`#cropProfileSelect`: `scorpio_cabbage`, `wombok_pechay`, `highland_carrots`, `iceberg_lettuce`, `roma_tomatoes`, `la_trinidad_strawberries`) and **3 settlement asset rails** (`#settlementAssetSelect`: `XLM`, `USDC`, `PHPX`, hydrated from `GET /api/crops`).
+   - Scrub the route timeline to `3.0h (26.4°C)` to trigger the HTTP 402 `/api/x402/route-weather-oracle` payment (`1.00 XLM`), and to `4.5h Divert Window (34.2°C)` to trigger the `6.50 XLM` driver advance, `36.00 XLM` original buyer escrow unwind, and `25.60 XLM` Velo checkout session.
+   - Click **`Replay 96h Dead-Zone Buffer`** (`#replayBufferBtn` -> `POST /api/agent/replay-buffer`) to verify monotonic sequence and HMAC-SHA256 attestation across offline LittleFS telemetry frames from [`packages/hardware/rev1_esp32s3_pod.ino`](./packages/hardware/rev1_esp32s3_pod.ino), streamed in real time over Server-Sent Events (`GET /api/agent/stream`).
+   - Inspect or co-sign the **Co-op Multi-Sig Treasury Guardrail** (`#treasuryPolicyBadge` -> `GET/POST /api/agent/treasury-policy`), dispatch an **Offline 2G SMS/Telegram Failover** exit alert (`#smsFailoverBtn` -> `GET/POST /api/agent/dispatch-alerts`), and compute a **Parametric Spoilage Insurance Quote** (`#parametricInsuranceBadge` -> `POST /api/agent/insurance-quote`).
+   - Enter custom `Temp (°C)` / `RH (%)` values in `#customTempInput` / `#customRhInput` and click **`Apply Sensor Frame`** to hit `POST /api/agent/ingest-telemetry` and stream live `[PERCEIVE]` logs into the **`AWITEN Clearinghouse Agent — Live Terminal`** drawer.
+   - Click **`Download Audit JSON`** (`exportTelemetryReport`) to export a PNS/BAFS 19:2018 & Stellar Testnet audit report.
+3. **Portal #2 (`Buyer Checkout & Sealed-Bid Terminal`):**
+   - Select any of the 4 regional off-taker tiers (`selectBrokerOffTakerTier`) or place a sealed bid (`#bidPriceInput`, `#bidHubSelect`) to update the live ledger (`#brokerBidLedgerBody`) and checkout amount.
+   - Click **`Pay via Velo Checkout`** to create a `@carts1024/velo-sdk` Checkout Session (`POST /api/velo/create-checkout`), then click **`Confirm Payment Webhook`** to sign and verify `payment.succeeded` via `Velo.webhooks.verify()`.
+4. **Portal #3 (`Driver App — Viajero Mobile Companion`):**
+   - Check the **2G SMS + Telegram Failover Banner** (`#driverSmsFailoverBox`) and verify that Mang Ramon's **Fuel & Toll Advance** card shows **`+6.50 XLM` (`₱6,500 PHP Eq.`)** with a clickable Stellar Expert transaction hash and that **Processor Floor Lock** reads **`BUYER ESCROW LOCKED VIA VELO`**.
+   - Check **`#webNfcStatusBadge`** (`NDEFReader` Web NFC detection with HMAC fallback), enter an unloaded dock scale weight in **`#weighbridgeKgInput`** (default `8000` kg; entering e.g. `7400` kg triggers `BAWAS_WEIGHT_DISCREPANCY_ALERT` via `POST /api/agent/weighbridge-settle`), and tap **`TAP DOCK NFC TO COMPLETE DELIVERY`**. The server verifies **Dual Hardware Attestation** (`BGT-402-POD-ESP32S3` + `BULACAN-DOCK3-NFC-TERMINAL`), releases net co-op funds (`23.80 XLM` at `8000` kg) to the Benguet Co-op, deducts the `4.5%` clearing fee, and reveals **`Download Settlement Certificate (JSON)`** (`downloadDriverSettlementCertificate` backed by `GET /api/agent/audit-report`).
+5. **Landing Page Corridor Network (`GET /api/partners` & `POST /api/partners`):**
+   - Submit the **`Join Corridor Network`** form to persist a new cooperative, broker, or processor into the active corridor pipeline across reloads.
 
 ---
 
@@ -300,6 +311,20 @@ All required keys are documented in [`env.template`](./env.template):
 ---
 
 ## 14. Future Roadmap
-- **Hardware-Signed Ed25519 NFC & ATECC608B Secure Element:** Move signing of the dock handoff tap directly onto the clip-on pod's `ESP32-S3` secure element over NDEF NFC at the Bulacan weighbridge.
-- **Automated PHP Fiat Off-Ramp Settlement:** Connect the Benguet Highland Co-op's `payment_escrow.claim` output to regulated Philippine peso liquidity rails so rescued payouts land directly in cooperative rural bank or GCash accounts within 60 seconds of dock weigh-in.
-- **Multi-Corridor Expansion:** Scale from the Benguet–Manila vegetable corridor (`BAPTC La Trinidad` $\rightarrow$ `Bulacan / Urdaneta / Bambang`) to Nueva Vizcaya (`NVAT`) and Bukidnon–Cagayan de Oro highland cold-chain routes.
+Aligned with the 4-horizon startup productionization plan (`../awiten_pay_sdlc_roadmap.md`):
+
+- **Horizon 1 — Multi-Crop Clearinghouse & QoL Usability (Implemented):** Multi-crop `VIAJERO_TRUCK_PRESETS` (`bgt402`, `bgt118`, `nvt309`), live sensor overrides & hardware-attested ingestion (`POST /api/agent/ingest-telemetry`), 4-tier + sealed-bid Broker Checkout, persistent partner directory (`GET/POST /api/partners`), live TreeSHAP/Firewall/Stage-5 UI sync, and PNS/BAFS 19:2018 audit & settlement certificate export (`GET /api/agent/audit-report`).
+- **Horizon 2 — Pre-Pitch & Hardware Pilot Readiness (Implemented):**
+  - `AWITEN.ai | REV-1` ESP32-S3 dual-SHT40 reference firmware ([`packages/hardware/rev1_esp32s3_pod.ino`](./packages/hardware/rev1_esp32s3_pod.ino)) with mbedTLS HMAC-SHA256 signing and 96-hour LittleFS ring-buffer persistence.
+  - Real-time Server-Sent Events (`GET /api/agent/stream`) and cryptographic dead-zone batch replay (`PodReplayBuffer` via `POST /api/agent/replay-buffer`).
+  - Android Chrome Web NFC (`NDEFReader`) detection in Portal #3 (`#webNfcStatusBadge`) with automatic HMAC-SHA256 dual-attestation fallback on desktop browsers.
+  - Atomic JSON runtime state persistence (`apps/server/src/state-store.js`) across server restarts for workflow stage, partners, alerts, and policy state.
+- **Horizon 3 — Commercial Corridor Pilot (Implemented):**
+  - Multi-asset settlement rails (`SETTLEMENT_ASSETS`: `XLM`, Circle `USDC`, regulated `PHPX`) wired through `DecisionEngine.evaluateEconomics()` and `#settlementAssetSelect`.
+  - Co-op Multi-Sig Treasury Guardrail (`DecisionEngine.evaluateTreasuryGuardrail()`, `GET/POST /api/agent/treasury-policy`, `#treasuryPolicyBadge`) blocking sub-floor or over-cap disbursements until 2/2 treasurer co-sign.
+  - Offline 2G SMS & Telegram driver failover dispatch (`GET/POST /api/agent/dispatch-alerts`, `#smsFailoverBtn`, `#driverSmsFailoverBox`).
+- **Horizon 4 — Scale & Institutional Clearinghouse (Implemented):**
+  - 6-crop calibrated PNS/BAFS kinetics library (`CROP_KINETICS_LIBRARY`: `scorpio_cabbage`, `wombok_pechay`, `highland_carrots`, `iceberg_lettuce`, `roma_tomatoes`, `la_trinidad_strawberries`) exposed via `GET /api/crops`.
+  - Digital weighbridge pro-rata settlement & *Bawas* shrinkage anomaly detector (`DecisionEngine.computeWeighbridgeSettlement()`, `POST /api/agent/weighbridge-settle`, `#weighbridgeKgInput`).
+  - Parametric spoilage & highway-closure underwriting engine (`DecisionEngine.computeParametricInsuranceQuote()`, `POST /api/agent/insurance-quote`, `#parametricInsuranceBadge`).
+- **Next Production Milestones:** Live Stellar Mainnet anchor onboarding (SEC/BSP-licensed PHPX issuer & Circle SEP-24 USDC), Postgres/SQLite multi-tenant persistence for regional cooperatives, and on-road ESP32-S3 REV-1 field fleet trials along the BAPTC La Trinidad-to-Manila corridor.

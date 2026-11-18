@@ -425,7 +425,7 @@
             <button id="dispatcherWalletPillBtn" type="button" class="console-wallet-pill-btn btn btn-outline btn-sm" onclick="openVeloWalletModal()">
                 Connect Velo Wallet
             </button>
-            <span id="firewallBadge" class="pill pill-green"><span class="status-dot status-dot-green"></span> Firewall Active</span>
+            <span id="firewallBadge" class="pill pill-amber"><span class="status-dot status-dot-amber"></span> Distress Broadcast (Off-Takers Open)</span>
             <span id="liveClock" style="font-size:12px; font-weight:700; color:var(--text-muted);"></span>
             <button class="btn btn-outline btn-sm" onclick="navigateTo('landing')">Back to Website</button>
             <button class="btn btn-danger btn-sm" onclick="logoutUser()">Sign Out</button>
@@ -433,6 +433,82 @@
     </header>
 
     <main class="console-main">
+
+        <!-- FLEET PRESET SELECTOR & LIVE SENSOR OVERRIDE BAR -->
+        <section class="fleet-control-bar" aria-label="Fleet Presets and Live Sensor Override">
+            <div class="fleet-preset-group">
+                <div class="fleet-preset-pills">
+                    <button id="presetBtnBgt402" type="button" class="fleet-pill-btn active" data-preset="bgt402" onclick="switchTruckPreset('bgt402')">
+                        BGT-402 · 8t Cabbage
+                    </button>
+                    <button id="presetBtnBgt118" type="button" class="fleet-pill-btn" data-preset="bgt118" onclick="switchTruckPreset('bgt118')">
+                        BGT-118 · 6.5t Wombok
+                    </button>
+                    <button id="presetBtnNvt309" type="button" class="fleet-pill-btn" data-preset="nvt309" onclick="switchTruckPreset('nvt309')">
+                        NVT-309 · 9t Carrots
+                    </button>
+                </div>
+                <select id="truckSelect" class="fleet-select-compact" onchange="switchTruckPreset(this.value)" aria-label="Truck Preset Selector">
+                    <option value="bgt402" selected>BGT-402 · 8t Cabbage</option>
+                    <option value="bgt118">BGT-118 · 6.5t Wombok</option>
+                    <option value="nvt309">NVT-309 · 9t Carrots</option>
+                </select>
+                <select id="cropProfileSelect" class="fleet-select-compact" onchange="switchCropProfileUI(this.value)" aria-label="PNS BAFS Crop Kinetics Selector">
+                    <option value="scorpio_cabbage" selected>Scorpio Head Cabbage (PNS/BAFS 19:2018)</option>
+                    <option value="wombok_pechay">Chinese Cabbage / Wombok (PNS/BAFS 38:2008)</option>
+                    <option value="highland_carrots">Highland Carrots (PNS/BAFS 16:2005)</option>
+                    <option value="iceberg_lettuce">Benguet Iceberg Lettuce (PNS/BAFS 49:2007)</option>
+                    <option value="roma_tomatoes">Highland Roma Tomatoes (PNS/BAFS 17:2005)</option>
+                    <option value="la_trinidad_strawberries">La Trinidad Strawberries (PNS/BAFS 142:2015)</option>
+                </select>
+                <select id="settlementAssetSelect" class="fleet-select-compact" onchange="switchSettlementAssetUI(this.value)" aria-label="Settlement Asset Rail Selector">
+                    <option value="XLM" selected>Rail: XLM (Testnet Scale)</option>
+                    <option value="USDC">Rail: USDC (Circle SEP-24)</option>
+                    <option value="PHPX">Rail: PHPX (Regulated PH Peso)</option>
+                </select>
+                <span id="activeCargoMeta" class="fleet-cargo-meta">Driver: Mang Ramon · 8,000 kg Scorpio Head Cabbage · Q10 2.15</span>
+            </div>
+
+            <div class="sensor-override-group">
+                <label for="customTempInput" class="sensor-label">Temp (°C)</label>
+                <input id="customTempInput" type="number" step="0.1" min="5" max="55" value="34.2" class="sensor-input-sm">
+                <label for="customRhInput" class="sensor-label">RH (%)</label>
+                <input id="customRhInput" type="number" step="1" min="10" max="100" value="54" class="sensor-input-sm">
+                <button id="applySensorOverrideBtn" type="button" class="btn btn-primary btn-xs" onclick="applyCustomSensorOverride()">
+                    Apply Sensor Frame
+                </button>
+                <button id="replayBufferBtn" type="button" class="btn btn-outline btn-xs" onclick="triggerDeadZoneReplayUI()">
+                    Replay 96h Dead-Zone Buffer
+                </button>
+                <button id="downloadAuditJsonBtn" type="button" class="btn btn-outline btn-xs" onclick="exportTelemetryReport()">
+                    Download Audit JSON
+                </button>
+            </div>
+        </section>
+
+        <!-- STARTUP GOVERNANCE, FAILOVER & UNDERWRITING STRIP -->
+        <section class="governance-strip-bar" aria-label="Treasury Governance, Failover, and Parametric Underwriting">
+            <div class="governance-strip-item">
+                <span class="sensor-label">Treasury Multi-Sig:</span>
+                <span id="treasuryPolicyBadge" class="pill pill-green">Auto-Approved Within Policy</span>
+                <button id="treasuryCoSignBtn" type="button" class="btn btn-outline btn-xs" onclick="approveTreasuryCoSignUI()">
+                    Co-Sign Low-Floor Bid
+                </button>
+            </div>
+            <div class="governance-strip-item">
+                <span class="sensor-label">Low-Bandwidth Dispatch:</span>
+                <button id="smsFailoverBtn" type="button" class="btn btn-outline btn-xs" onclick="triggerSmsFailoverDispatchUI()">
+                    Send 2G SMS / Telegram Failover
+                </button>
+            </div>
+            <div class="governance-strip-item">
+                <span class="sensor-label">Parametric Underwriting:</span>
+                <span id="parametricInsuranceBadge" class="pill pill-blue">Policy Active · Quote Ready</span>
+                <button id="insuranceQuoteBtn" type="button" class="btn btn-outline btn-xs" onclick="requestParametricInsuranceQuoteUI()">
+                    Quote Parametric Coverage
+                </button>
+            </div>
+        </section>
 
         <!-- 4 SIMPLE KPI CARDS -->
         <div class="kpi-grid-4">
@@ -521,14 +597,14 @@
                     <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:12px; margin-bottom:12px;">
                         <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid #e2e8f0;">
                             <span style="font-size:12px; font-weight:700; color:#64748b;">Continue to Manila (Spoiled)</span>
-                            <strong style="font-size:13.5px; color:#dc2626;">₱120,000 (12.00 XLM)</strong>
+                            <strong id="evCompareManilaVal" style="font-size:13.5px; color:#dc2626;">₱120,000 (12.00 XLM)</strong>
                         </div>
                         <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid #e2e8f0;">
-                            <span style="font-size:12px; font-weight:700; color:#64748b;">Divert to Bulacan (@ ₱32/kg)</span>
-                            <strong style="font-size:13.5px; color:#16a34a;">₱237,980 (23.80 XLM Net)</strong>
+                            <span id="evCompareDivertLabel" style="font-size:12px; font-weight:700; color:#64748b;">Divert to Bulacan (@ ₱32/kg)</span>
+                            <strong id="evCompareDivertVal" style="font-size:13.5px; color:#16a34a;">₱237,980 (23.80 XLM Net)</strong>
                         </div>
                         <div style="background:#ecfdf5; border:1px solid rgba(16,185,129,0.3); border-radius:8px; padding:8px; margin-top:8px; text-align:center;">
-                            <div class="kpi-val-hero success" style="font-size:22px;">+₱117,980 SAVED (+98.3%)</div>
+                            <div id="evCompareSavedBanner" class="kpi-val-hero success" style="font-size:22px;">+₱117,980 SAVED (+98.3%)</div>
                         </div>
                     </div>
 
@@ -542,32 +618,39 @@
                         </button>
                     </div>
 
-                    <!-- COMPACT 4-STEP PIPELINE -->
+                    <!-- 5-STAGE AUTONOMOUS CLEARINGHOUSE PIPELINE -->
                     <div class="pipeline-5row" style="margin-bottom:12px;">
-                        <div class="pipeline-step">
+                        <div class="pipeline-step is-completed" data-stage="1">
                             <div style="display:flex; align-items:center; gap:6px;">
                                 <span class="pipeline-idx">01</span>
                                 <div><strong>Pod Attested</strong> <span style="font-size:11px; color:#64748b;">(device_registry)</span></div>
                             </div>
                             <a id="txLinkRegisterDevice" href="https://stellar.expert/explorer/testnet/tx/279fb4f3aa4adac7838c4bb056f74122f4795caecedff4915ae8f3f5721dfe28" target="_blank" rel="noopener" class="tx-pill-link">[Tx]</a>
                         </div>
-                        <div class="pipeline-step">
+                        <div class="pipeline-step is-completed" data-stage="2">
                             <div style="display:flex; align-items:center; gap:6px;">
                                 <span class="pipeline-idx">02</span>
+                                <div><strong>x402 Oracle Queried</strong> <span style="font-size:11px; color:#64748b;">(1.00 XLM HTTP 402)</span></div>
+                            </div>
+                            <a id="txLinkOracleQuery" href="https://stellar.expert/explorer/testnet/tx/6e68099666f687f3d1ea85f4cdde1183c40f849b27ed0c60d6f7c206229c26bd" target="_blank" rel="noopener" class="tx-pill-link">[Tx]</a>
+                        </div>
+                        <div class="pipeline-step is-active" data-stage="3">
+                            <div style="display:flex; align-items:center; gap:6px;">
+                                <span class="pipeline-idx">03</span>
                                 <div><strong>6.50 XLM Fuel Sent</strong> <span style="font-size:11px; color:#64748b;">(defund_escrow 36 XLM)</span></div>
                             </div>
                             <a id="txLinkDefundEscrow" href="https://stellar.expert/explorer/testnet/tx/26d1feec7625b1b8a5de61edf42d0a9bf00258a33640d7719f223733a94b020a" target="_blank" rel="noopener" class="tx-pill-link">[Tx]</a>
                         </div>
-                        <div class="pipeline-step">
+                        <div class="pipeline-step" data-stage="4">
                             <div style="display:flex; align-items:center; gap:6px;">
-                                <span class="pipeline-idx">03</span>
+                                <span class="pipeline-idx">04</span>
                                 <div><strong>25.60 XLM Velo Floor</strong> <span style="font-size:11px; color:#64748b;">(PaymentIntent locked)</span></div>
                             </div>
                             <a id="txLinkFundEscrow" href="https://stellar.expert/explorer/testnet/tx/3ca5f7ae30a12d167feb8218ab79e050799a405ab0d2a57a66aea6e3f6a7fd9b" target="_blank" rel="noopener" class="tx-pill-link">[Tx]</a>
                         </div>
-                        <div class="pipeline-step">
+                        <div class="pipeline-step" data-stage="5">
                             <div style="display:flex; align-items:center; gap:6px;">
-                                <span class="pipeline-idx">04</span>
+                                <span class="pipeline-idx">05</span>
                                 <div><strong>23.80 XLM Co-op Paid</strong> <span style="font-size:11px; color:#64748b;">(NFC dock tap release)</span></div>
                             </div>
                             <a id="txLinkRegisterAgent" href="https://stellar.expert/explorer/testnet/tx/6e72a527d8348d1d10e749c0ee33708e3479f81de244a0fb17820ecc8cd33def" target="_blank" rel="noopener" class="tx-pill-link">[Tx]</a>
@@ -710,7 +793,6 @@
                     <span id="dispatcherHighestBidLabel">₱33.50 / kg</span>
                     <a id="txLinkRegisterDock" href="https://stellar.expert/explorer/testnet/tx/279fb4f3aa4adac7838c4bb056f74122f4795caecedff4915ae8f3f5721dfe28" target="_blank" rel="noopener">Dock Tx</a>
                     <a id="txLinkClearingFee" href="https://stellar.expert/explorer/testnet/tx/6e72a527d8348d1d10e749c0ee33708e3479f81de244a0fb17820ecc8cd33def" target="_blank" rel="noopener">Fee Tx</a>
-                    <select id="truckSelect"><option value="bgt402" selected>BGT-402</option></select>
                     <input type="checkbox" id="autonomousAgentToggle" checked>
                     <span id="aiActionHeader"><span id="aiAction">1-Tap Divert Now</span></span>
                     <span id="rerouteBannerDesc">Divert BGT-402</span>
@@ -753,17 +835,150 @@
     </header>
 
     <main class="console-main">
-        <div class="single-card-center-wrap">
-            <div class="single-checkout-card">
+        <div class="broker-workspace-grid">
+            <!-- LEFT: 4-TIER REGIONAL OFF-TAKER SELECTOR & SEALED-BID MARKETPLACE -->
+            <div style="display:flex; flex-direction:column; gap:18px;">
+                <div class="clean-card">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+                        <div>
+                            <span class="kpi-label-compact">4-TIER REGIONAL OFF-TAKER CLEARINGHOUSE</span>
+                            <h3 style="margin:2px 0 0; font-size:18px; color:var(--brand-forest);">Select Contracted Floor or Regional Buyer</h3>
+                        </div>
+                        <span class="pill pill-green">Instant Velo Escrow</span>
+                    </div>
+
+                    <div class="offtaker-tier-grid">
+                        <button type="button" class="offtaker-tier-card is-selected" data-tier-id="bulacan-dehydrator" onclick="selectBrokerOffTakerTier('bulacan-dehydrator')">
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                                <span class="pill pill-green" style="font-size:10px;">RECOMMENDED · GUARANTEED FLOOR</span>
+                                <strong style="color:var(--brand-green); font-size:15px;">25.60 XLM</strong>
+                            </div>
+                            <strong class="offtaker-name">Bulacan Food Dehydrator</strong>
+                            <span class="offtaker-meta">Meycauayan Dock 3 · ₱32.00 / kg · ₱256,000 Gross</span>
+                        </button>
+
+                        <button type="button" class="offtaker-tier-card" data-tier-id="urdaneta-broker" onclick="selectBrokerOffTakerTier('urdaneta-broker')">
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                                <span class="pill pill-blue" style="font-size:10px;">LIVE REGIONAL BROKER BID</span>
+                                <strong style="color:#1d4ed8; font-size:15px;">26.80 XLM</strong>
+                            </div>
+                            <strong class="offtaker-name">Urdaneta Sealed Bid Broker</strong>
+                            <span class="offtaker-meta">Urdaneta Wholesale Bagsakan · ₱33.50 / kg · ₱268,000 Gross</span>
+                        </button>
+
+                        <button type="button" class="offtaker-tier-card" data-tier-id="dti-kadiwa" onclick="selectBrokerOffTakerTier('dti-kadiwa')">
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                                <span class="pill pill-amber" style="font-size:10px;">INSTITUTIONAL FLOOR</span>
+                                <strong style="color:#b45309; font-size:15px;">19.20 XLM</strong>
+                            </div>
+                            <strong class="offtaker-name">DTI e-Kadiwa / LGU Feeding Hub</strong>
+                            <span class="offtaker-meta">Central Luzon Kadiwa Depot · ₱24.00 / kg · ₱192,000 Gross</span>
+                        </button>
+
+                        <button type="button" class="offtaker-tier-card" data-tier-id="feed-mill" onclick="selectBrokerOffTakerTier('feed-mill')">
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                                <span class="pill pill-red" style="font-size:10px;">LAST-RESORT BIOMASS FLOOR</span>
+                                <strong style="color:#b91c1c; font-size:15px;">9.60 XLM</strong>
+                            </div>
+                            <strong class="offtaker-name">Central Luzon Feed Mill</strong>
+                            <span class="offtaker-meta">San Fernando Biomass Silo · ₱12.00 / kg · ₱96,000 Gross</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- SEALED-BID SUBMISSION & LIVE LEDGER -->
+                <div class="clean-card">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+                        <div>
+                            <span class="kpi-label-compact">SEALED-BID AUCTION &amp; LEDGER</span>
+                            <div style="font-size:13px; color:var(--text-secondary); margin-top:2px;">
+                                Leading Bid: <strong id="brokerCurrentHighBid" style="color:#1d4ed8;">₱33.50 / kg (₱268,000 · 26.80 XLM)</strong>
+                            </div>
+                        </div>
+                        <span class="pill pill-blue">Window: <span id="auctionCountdown" style="margin-left:4px;">02:44:18</span></span>
+                    </div>
+
+                    <div id="broker-feed" class="broker-tab active">
+                        <form id="brokerSealedBidForm" onsubmit="submitBrokerBid(event)">
+                            <div class="form-row-2col" style="margin-bottom:10px;">
+                                <div class="form-group" style="margin-bottom:0;">
+                                    <label for="bidPriceInput">Sealed Bid Price (₱/kg)</label>
+                                    <div style="display:flex; gap:6px;">
+                                        <input id="bidPriceInput" type="number" step="0.5" min="12" value="34.5" oninput="updateBidTotalPreview()" class="form-control">
+                                        <button type="button" class="btn btn-outline btn-xs" onclick="adjustBrokerBid(0.5)">+₱0.50</button>
+                                        <button type="button" class="btn btn-outline btn-xs" onclick="adjustBrokerBid(1.0)">+₱1.00</button>
+                                    </div>
+                                </div>
+                                <div class="form-group" style="margin-bottom:0;">
+                                    <label for="bidHubSelect">Delivery Bagsakan / Processor Hub</label>
+                                    <select id="bidHubSelect" class="form-control">
+                                        <option value="Bulacan Food Dehydrator (Meycauayan Dock 3)">Bulacan Food Dehydrator (Meycauayan Dock 3)</option>
+                                        <option value="Urdaneta Wholesale Bagsakan">Urdaneta Wholesale Bagsakan</option>
+                                        <option value="DTI e-Kadiwa Regional Depot">DTI e-Kadiwa Regional Depot</option>
+                                        <option value="Central Luzon Feed Mill (San Fernando)">Central Luzon Feed Mill (San Fernando)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 12px; margin-bottom:12px;">
+                                <div style="font-size:12.5px; color:var(--text-secondary);">
+                                    Escrow Total Preview: <strong id="bidTotalPreview" style="color:var(--brand-forest);">₱276,000 · 27.60 XLM</strong>
+                                </div>
+                                <button type="submit" class="btn btn-blue btn-sm">
+                                    Submit Sealed Bid &amp; Update Checkout
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+
+                    <div id="broker-bids" class="broker-tab active">
+                        <div style="overflow-x:auto;">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Lot</th>
+                                        <th>Destination Hub</th>
+                                        <th>Bid Rate</th>
+                                        <th>Escrow Value</th>
+                                        <th>Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="brokerBidLedgerBody">
+                                    <tr>
+                                        <td><strong>#BGT-402</strong> (8,000 kg Cabbage)</td>
+                                        <td>Urdaneta Wholesale Bagsakan</td>
+                                        <td><strong style="color:#1d4ed8;">₱33.50 / kg</strong></td>
+                                        <td><strong>₱268,000 (26.80 XLM)</strong></td>
+                                        <td><span class="pill pill-blue">Highest Sealed Bid</span></td>
+                                    </tr>
+                                    <tr>
+                                        <td><strong>#BGT-402</strong> (8,000 kg Cabbage)</td>
+                                        <td>Bulacan Food Dehydrator (Dock 3)</td>
+                                        <td><strong style="color:var(--brand-green);">₱32.00 / kg</strong></td>
+                                        <td><strong>₱256,000 (25.60 XLM)</strong></td>
+                                        <td><span class="pill pill-green">Contracted Floor</span></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- RIGHT: VELO CHECKOUT TERMINAL CARD -->
+            <div class="single-checkout-card" style="position:sticky; top:84px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-                    <span class="pill pill-blue"><span class="status-dot status-dot-green"></span> LOT #BGT-402</span>
+                    <span class="pill pill-blue"><span class="status-dot status-dot-green"></span> <span id="brokerLotBadge">LOT #BGT-402</span></span>
                     <span id="brokerVeloStatusBadge" class="pill pill-amber">Ready for Checkout</span>
                 </div>
 
-                <h2 style="font-size:22px; color:var(--brand-forest); margin:0 0 6px;">
+                <h2 id="brokerLotTitle" style="font-size:22px; color:var(--brand-forest); margin:0 0 6px;">
                     8,000 kg Highland Head Cabbage
                 </h2>
-                <p style="font-size:13px; color:var(--text-muted); margin-bottom:16px;">
+                <p id="brokerSelectedBuyerLabel" style="font-size:13px; color:var(--text-secondary); font-weight:700; margin-bottom:4px;">
+                    Bulacan Food Dehydrator (Meycauayan Dock 3)
+                </p>
+                <p style="font-size:12.5px; color:var(--text-muted); margin-bottom:16px;">
                     Approaching Meycauayan Dock 3 (ETA 35m) · Attested Pod <code>BGT-402-POD-ESP32S3</code>
                 </p>
 
@@ -773,17 +988,17 @@
                         <span>Verified Freshness</span>
                     </div>
                     <div class="hero-kpi-box">
-                        <strong style="color:#15803d;">₱32.00 / kg</strong>
-                        <span>Contract Floor</span>
+                        <strong id="brokerSelectedPriceLabel" style="color:#15803d;">₱32.00 / kg</strong>
+                        <span>Selected Rate</span>
                     </div>
                     <div class="hero-kpi-box">
-                        <strong style="color:var(--brand-green);">25.60 XLM</strong>
-                        <span>₱256,000 Gross</span>
+                        <strong id="brokerCheckoutAmountXlm" style="color:var(--brand-green);">25.60 XLM</strong>
+                        <span id="brokerCheckoutGrossPhp">₱256,000 Gross</span>
                     </div>
                 </div>
 
                 <div style="display:flex; flex-direction:column; gap:10px;">
-                    <button type="button" class="btn btn-primary btn-lg" style="width:100%;" onclick="launchVeloCheckoutFromBroker()">
+                    <button id="brokerPayBtn" type="button" class="btn btn-primary btn-lg" style="width:100%;" onclick="launchVeloCheckoutFromBroker()">
                         Pay 25.60 XLM via Velo Checkout
                     </button>
                     <button type="button" class="btn btn-outline" style="width:100%;" onclick="simulateVerifiedVeloWebhookUI()">
@@ -793,20 +1008,6 @@
 
                 <div id="brokerVeloSessionInfo" style="font-size:12px; color:var(--text-secondary); margin-top:12px; text-align:center;">
                     Locks ₱256,000 (25.60 XLM) in escrow and unlocks Dock 3 NFC delivery.
-                </div>
-
-                <!-- HIDDEN COMPATIBILITY BID ELEMENTS -->
-                <div style="display:none;">
-                    <strong id="brokerCurrentHighBid">₱33.50 / kg</strong>
-                    <div id="broker-feed" class="broker-tab active">
-                        <span id="auctionCountdown">02:44:18</span>
-                        <input id="bidPriceInput" type="number" value="34.5">
-                        <select id="bidHubSelect"><option value="Bulacan">Bulacan</option></select>
-                        <span id="bidTotalPreview">₱276,000</span>
-                    </div>
-                    <div id="broker-bids" class="broker-tab">
-                        <table><tbody id="brokerBidLedgerBody"></tbody></table>
-                    </div>
                 </div>
             </div>
         </div>
@@ -902,6 +1103,37 @@
                     </div>
                 </div>
 
+                <!-- 2b. 2G SMS / TELEGRAM FAILOVER DISPATCH BANNER -->
+                <div id="driverSmsFailoverBox" class="phone-card driver-sms-banner">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                        <span style="font-size:10.5px; font-weight:800; text-transform:uppercase; color:#1d4ed8;">
+                            2G SMS / TELEGRAM FAILOVER
+                        </span>
+                        <span class="pill pill-blue" style="font-size:10px;">STANDBY</span>
+                    </div>
+                    <div id="driverSmsFailoverText" style="font-size:11.5px; color:var(--text-secondary); margin-top:4px;">
+                        Ready to mirror exit coordinates and 6.50 XLM advance link over 2G SMS &amp; Telegram.
+                    </div>
+                </div>
+
+                <!-- 2c. DIGITAL WEIGHBRIDGE & WEB NFC DOCK CARD -->
+                <div class="phone-card weighbridge-dock-card">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px;">
+                        <span style="font-size:10.5px; font-weight:800; text-transform:uppercase; color:var(--brand-forest);">
+                            WEIGHBRIDGE &amp; WEB NFC DOCK
+                        </span>
+                        <span id="webNfcStatusBadge" class="pill pill-green" style="font-size:10px;">
+                            Web NFC (NDEFReader) / HMAC Dual Attestation Ready
+                        </span>
+                    </div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                        <label for="weighbridgeKgInput" style="font-size:11.5px; font-weight:700; color:var(--text-secondary);">
+                            Actual Dock Weight (kg):
+                        </label>
+                        <input id="weighbridgeKgInput" type="number" min="100" step="10" value="8000" class="sensor-input-sm" style="width:92px;">
+                    </div>
+                </div>
+
                 <!-- 3. ONE GIANT SINGLE-TAP BUTTON -->
                 <button id="nfcHandoffBtn" type="button" class="nfc-tap-btn" onclick="confirmDriverNfcHandoff()">
                     TAP DOCK NFC TO COMPLETE DELIVERY
@@ -924,6 +1156,9 @@
                             View Settlement Receipt on Stellar Expert &rarr;
                         </a>
                     </div>
+                    <button id="downloadDriverCertificateBtn" type="button" class="btn btn-outline btn-sm" style="width:100%; margin-top:10px;" onclick="downloadDriverSettlementCertificate()">
+                        Download Settlement Certificate (JSON)
+                    </button>
                 </div>
             </div>
         </div>

@@ -13,7 +13,11 @@ import {
 } from '../../shared/src/index.js';
 import {
   DecisionEngine,
+  PodReplayBuffer,
   NoirService,
+  CROP_KINETICS_LIBRARY,
+  SETTLEMENT_ASSETS,
+  DEFAULT_TREASURY_POLICY,
   computeDeviceHashHex,
   getNativeXlmSacAddress,
 } from '../src/index.js';
@@ -21,6 +25,7 @@ import {
   createApp,
   signVeloWebhookPayload,
 } from '../../../apps/server/src/index.js';
+import { DEFAULT_STATE_FILE_PATH } from '../../../apps/server/src/state-store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,8 +63,142 @@ async function runVerification() {
   assert.equal(evalHour45.noirAction.amountXlm, '6.50');
   assert.equal(evalHour45.veloAction.amountXlm, '25.60');
 
+  // Verify multi-crop DecisionEngine presets (bgt118 Wombok & nvt309 Carrots)
+  for (const [presetId, expectedTonnage] of [
+    ['bgt118', 6500],
+    ['nvt309', 9000],
+  ]) {
+    const presetEval = engine.evaluate({ presetId });
+    assert.equal(presetEval.presetId, presetId);
+    assert.ok(
+      Number.isFinite(presetEval.telemetry.respirationMwPerKg),
+      `${presetId} respirationMwPerKg must be finite`
+    );
+    assert.ok(
+      Number.isFinite(presetEval.telemetry.vpd),
+      `${presetId} vpd must be finite`
+    );
+    assert.ok(
+      presetEval.economics &&
+        Number.isFinite(presetEval.economics.evManilaPhp) &&
+        Number.isFinite(presetEval.economics.evDivertNetPhp) &&
+        Number.isFinite(presetEval.economics.deltaEvPhp),
+      `${presetId} economics must return finite EV metrics`
+    );
+    assert.equal(presetEval.economics.tonnageKg, expectedTonnage);
+  }
+
+  // Horizon 2-4 Domain Checks: 6-Crop PNS/BAFS Kinetics, Multi-Asset Rails, Treasury Guardrail,
+  // Weighbridge Bawas Settlement, Parametric Insurance, and PodReplayBuffer
+  const expectedCrops = [
+    'scorpio_cabbage',
+    'wombok_pechay',
+    'highland_carrots',
+    'iceberg_lettuce',
+    'roma_tomatoes',
+    'la_trinidad_strawberries',
+  ];
+  assert.deepEqual(Object.keys(CROP_KINETICS_LIBRARY), expectedCrops);
+  assert.deepEqual(Object.keys(SETTLEMENT_ASSETS), ['XLM', 'USDC', 'PHPX']);
+  assert.ok(DEFAULT_TREASURY_POLICY.minAutoApproveFloorRatio > 0);
+
+  const strawberryEval = engine.evaluate({
+    presetId: 'bgt402',
+    cropId: 'la_trinidad_strawberries',
+    settlementAsset: 'USDC',
+    hour: 4.5,
+  });
+  assert.equal(strawberryEval.cropProfile.id, 'la_trinidad_strawberries');
+  assert.equal(strawberryEval.economics.settlementAsset, 'USDC');
+  assert.ok(strawberryEval.economics.settlementAssetQuotes.PHPX);
+
+  const guardrailAuto = engine.evaluateTreasuryGuardrail({
+    offerPricePhpPerKg: 32.0,
+    floorPricePhpPerKg: 32.0,
+    driverAdvanceXlm: 6.5,
+  });
+  assert.equal(guardrailAuto.allowed, true);
+  assert.equal(guardrailAuto.floorRatio, 1);
+
+  const guardrailBlocked = engine.evaluateTreasuryGuardrail({
+    offerPricePhpPerKg: 24.0,
+    floorPricePhpPerKg: 32.0,
+    driverAdvanceXlm: 6.5,
+  });
+  assert.equal(guardrailBlocked.allowed, false);
+  assert.equal(guardrailBlocked.status, 'COOP_TREASURER_COSIGN_REQUIRED');
+  assert.equal(guardrailBlocked.floorRatio, 0.75);
+
+  const guardrailCosigned = engine.evaluateTreasuryGuardrail({
+    offerPricePhpPerKg: 24.0,
+    floorPricePhpPerKg: 32.0,
+    driverAdvanceXlm: 6.5,
+    treasurerApproved: true,
+  });
+  assert.equal(guardrailCosigned.allowed, true);
+  assert.equal(guardrailCosigned.status, 'COSIGNED_BY_TREASURER');
+
+  const weighExact = engine.computeWeighbridgeSettlement({
+    manifestTonnageKg: 8000,
+    actualWeighbridgeKg: 8000,
+    pricePhpPerKg: 32.0,
+  });
+  assert.equal(weighExact.status, 'VERIFIED_NORMAL_SHRINKAGE');
+  assert.equal(weighExact.netCoopXlm, '23.80');
+
+  const weighBawas = engine.computeWeighbridgeSettlement({
+    manifestTonnageKg: 8000,
+    actualWeighbridgeKg: 7400,
+    pricePhpPerKg: 32.0,
+  });
+  assert.equal(weighBawas.status, 'BAWAS_WEIGHT_DISCREPANCY_ALERT');
+  assert.equal(weighBawas.shrinkageKg, 600);
+
+  const quoteMonitoring = engine.computeParametricInsuranceQuote({
+    tonnageKg: 8000,
+    normalPricePhpPerKg: 45.0,
+    tempC: 30.0,
+    rulHours: 4.0,
+    etaManilaHours: 8.5,
+    highwayClosureHours: 0,
+  });
+  assert.equal(quoteMonitoring.triggerStatus, 'POLICY_ACTIVE_MONITORING');
+  assert.equal(quoteMonitoring.payoutTriggered, false);
+
+  const quoteTriggered = engine.computeParametricInsuranceQuote({
+    tonnageKg: 8000,
+    normalPricePhpPerKg: 45.0,
+    tempC: 34.2,
+    rulHours: 0.6,
+    etaManilaHours: 8.5,
+    highwayClosureHours: 7.5,
+  });
+  assert.equal(quoteTriggered.triggerStatus, 'PARAMETRIC_CLOSURE_PAYOUT_TRIGGERED');
+  assert.equal(quoteTriggered.payoutTriggered, true);
+  assert.ok(quoteTriggered.parametricPayoutPhp > 0);
+
+  const replayBuffer = new PodReplayBuffer({ decisionEngine: engine });
+  const deadZoneBatch = replayBuffer.generateDeadZoneBatch({
+    deviceSerial: TRUCK_POD_DEVICE_SERIAL,
+    presetId: 'bgt402',
+    startHour: 0.5,
+    endHour: 2.5,
+    stepHours: 0.5,
+  });
+  assert.equal(deadZoneBatch.length, 5);
+  const cleanReplay = replayBuffer.verifyAndReplayBatch(deadZoneBatch);
+  assert.equal(cleanReplay.ok, true);
+  assert.equal(cleanReplay.verifiedCount, 5);
+
+  const tamperedBatch = deadZoneBatch.map((f, i) =>
+    i === 2 ? { ...f, tempC: 99.9 } : f
+  );
+  const tamperedReplay = replayBuffer.verifyAndReplayBatch(tamperedBatch);
+  assert.equal(tamperedReplay.ok, false);
+  assert.ok(tamperedReplay.rejectedCount >= 1);
+
   console.log(
-    `[PASS 1/6] DecisionEngine verified: Hour 4.5 -> VPD=${evalHour45.telemetry.vpd} kPa, R_resp=${evalHour45.telemetry.respirationMwPerKg} mW/kg, RUL=${evalHour45.telemetry.rulHours}h, deltaEV=+₱${evalHour45.economics.deltaEvPhp.toLocaleString('en-US')} (${evalHour45.decision})`
+    `[PASS 1/6] DecisionEngine verified: Hour 4.5 -> VPD=${evalHour45.telemetry.vpd} kPa, R_resp=${evalHour45.telemetry.respirationMwPerKg} mW/kg, RUL=${evalHour45.telemetry.rulHours}h, deltaEV=+₱${evalHour45.economics.deltaEvPhp.toLocaleString('en-US')} (${evalHour45.decision}) + 6 crops + Horizons 2-4 domain logic`
   );
 
   // -------------------------------------------------------------------------
@@ -188,7 +327,8 @@ async function runVerification() {
   );
   assert.ok(getNativeXlmSacAddress().startsWith('C'));
 
-  const app = createApp();
+  const hadRuntimeStateBefore = fs.existsSync(DEFAULT_STATE_FILE_PATH);
+  const app = createApp({ persistState: false });
   const server = await new Promise((resolve) => {
     const srv = app.listen(0, () => resolve(srv));
   });
@@ -347,8 +487,278 @@ async function runVerification() {
     assert.equal(handoffJson.receipt.clearingFeeXlm, '1.15');
     assert.equal(handoffJson.receipt.unwoundManilaEscrowXlm, '36.00');
     assert.equal(handoffJson.receipt.netPayoutPhp, 237980);
+
+    // 4g. Verify POST /api/agent/ingest-telemetry (override, attested proof, invalid sig)
+    const ingestOverrideRes = await fetch(`${baseUrl}/api/agent/ingest-telemetry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ presetId: 'bgt402', hour: 4.5, tempC: 35.0, rhPercent: 52 }),
+    });
+    assert.equal(ingestOverrideRes.status, 200);
+    const ingestOverrideJson = await ingestOverrideRes.json();
+    assert.equal(ingestOverrideJson.ok, true);
+    assert.equal(ingestOverrideJson.hardwareVerified, false);
+
+    const ingestProofPayload = { presetId: 'bgt402', hour: 4.5, tempC: 34.2, rhPercent: 54 };
+    const validIngestProof = generateHardwareProof(TRUCK_POD_DEVICE_SERIAL, ingestProofPayload);
+    const ingestVerifiedRes = await fetch(`${baseUrl}/api/agent/ingest-telemetry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...ingestProofPayload,
+        hardwareProof: validIngestProof,
+      }),
+    });
+    assert.equal(ingestVerifiedRes.status, 200);
+    const ingestVerifiedJson = await ingestVerifiedRes.json();
+    assert.equal(ingestVerifiedJson.ok, true);
+    assert.equal(ingestVerifiedJson.hardwareVerified, true);
+
+    const invalidIngestProof = {
+      ...validIngestProof,
+      signature: validIngestProof.signature.replace(/[a-f0-9]{4}$/i, '0000'),
+    };
+    const ingestInvalidRes = await fetch(`${baseUrl}/api/agent/ingest-telemetry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...ingestProofPayload,
+        hardwareProof: invalidIngestProof,
+      }),
+    });
+    assert.equal(ingestInvalidRes.status, 400);
+    const ingestInvalidJson = await ingestInvalidRes.json();
+    assert.equal(ingestInvalidJson.ok, false);
+
+    // 4h. Verify GET/POST /api/partners (3 seeded partners, 201 create, 400 reject missing)
+    const partnersListRes = await fetch(`${baseUrl}/api/partners`);
+    assert.equal(partnersListRes.status, 200);
+    const partnersListJson = await partnersListRes.json();
+    assert.equal(partnersListJson.ok, true);
+    assert.equal(partnersListJson.partners.length, 3);
+
+    const partnerBadRes = await fetch(`${baseUrl}/api/partners`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orgName: '', role: 'Regional Broker' }),
+    });
+    assert.equal(partnerBadRes.status, 400);
+    const partnerBadJson = await partnerBadRes.json();
+    assert.equal(partnerBadJson.ok, false);
+
+    const partnerCreateRes = await fetch(`${baseUrl}/api/partners`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orgName: 'Pangasinan Cold Chain Co-op',
+        role: 'Regional Broker',
+        corridor: 'Urdaneta, Pangasinan',
+        capacity: '12 Tons/Wk',
+        contact: 'ops@pangasinancoldchain.ph',
+      }),
+    });
+    assert.equal(partnerCreateRes.status, 201);
+    const partnerCreateJson = await partnerCreateRes.json();
+    assert.equal(partnerCreateJson.ok, true);
+    assert.equal(partnerCreateJson.partners.length, 4);
+
+    // 4i. Verify GET /api/agent/audit-report
+    const auditRes = await fetch(`${baseUrl}/api/agent/audit-report`);
+    assert.equal(auditRes.status, 200);
+    const auditJson = await auditRes.json();
+    assert.equal(auditJson.ok, true);
+    assert.ok(
+      typeof auditJson.standard === 'string' && auditJson.standard.includes('PNS/BAFS 19:2018'),
+      'audit-report standard must include PNS/BAFS 19:2018'
+    );
+    assert.ok(auditJson.evaluation, 'audit-report must include evaluation');
+    assert.ok(auditJson.testnetProofs, 'audit-report must include testnetProofs');
+
+    // 4j. Horizon 2-4 E2E: SSE stream, Replay Buffer, Treasury Policy, Dispatch Alerts,
+    //     6-Crop Catalog, Weighbridge Pro-Rata Settlement, and Parametric Insurance Quote
+    const sseRes = await fetch(`${baseUrl}/api/agent/stream?once=1`);
+    assert.equal(sseRes.status, 200);
+    assert.ok(
+      (sseRes.headers.get('content-type') || '').includes('text/event-stream'),
+      'GET /api/agent/stream must return text/event-stream'
+    );
+    const sseBody = await sseRes.text();
+    assert.ok(
+      sseBody.includes('event: connected'),
+      'SSE stream must emit event: connected'
+    );
+
+    const replayOkRes = await fetch(`${baseUrl}/api/agent/replay-buffer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        presetId: 'bgt402',
+        startHour: 0.5,
+        endHour: 2.5,
+        stepHours: 0.5,
+      }),
+    });
+    assert.equal(replayOkRes.status, 200);
+    const replayOkJson = await replayOkRes.json();
+    assert.equal(replayOkJson.ok, true);
+    assert.ok(replayOkJson.replayResult.verifiedCount >= 5);
+
+    const replayTamperedRes = await fetch(`${baseUrl}/api/agent/replay-buffer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frames: tamperedBatch }),
+    });
+    assert.equal(replayTamperedRes.status, 400);
+    const replayTamperedJson = await replayTamperedRes.json();
+    assert.equal(replayTamperedJson.ok, false);
+
+    const oversizedFrames = new Array(1153).fill({ seq: 1 });
+    const replayOversizedRes = await fetch(`${baseUrl}/api/agent/replay-buffer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frames: oversizedFrames }),
+    });
+    assert.equal(replayOversizedRes.status, 400);
+
+    const policyGetRes = await fetch(`${baseUrl}/api/agent/treasury-policy`);
+    assert.equal(policyGetRes.status, 200);
+    const policyGetJson = await policyGetRes.json();
+    assert.equal(policyGetJson.ok, true);
+    assert.equal(policyGetJson.guardrail.allowed, true);
+
+    const policyBlockedRes = await fetch(`${baseUrl}/api/agent/treasury-policy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        offerPricePhpPerKg: 22.0,
+        floorPricePhpPerKg: 32.0,
+        driverAdvanceXlm: 6.5,
+        treasurerApproved: false,
+      }),
+    });
+    assert.equal(policyBlockedRes.status, 200);
+    const policyBlockedJson = await policyBlockedRes.json();
+    assert.equal(policyBlockedJson.ok, true);
+    assert.equal(policyBlockedJson.guardrail.allowed, false);
+    assert.equal(policyBlockedJson.guardrail.status, 'COOP_TREASURER_COSIGN_REQUIRED');
+
+    const policyCosignRes = await fetch(`${baseUrl}/api/agent/treasury-policy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        offerPricePhpPerKg: 22.0,
+        floorPricePhpPerKg: 32.0,
+        driverAdvanceXlm: 6.5,
+        treasurerApproved: true,
+      }),
+    });
+    assert.equal(policyCosignRes.status, 200);
+    const policyCosignJson = await policyCosignRes.json();
+    assert.equal(policyCosignJson.ok, true);
+    assert.equal(policyCosignJson.guardrail.allowed, true);
+
+    const alertsGetRes = await fetch(`${baseUrl}/api/agent/dispatch-alerts`);
+    assert.equal(alertsGetRes.status, 200);
+    const alertsGetJson = await alertsGetRes.json();
+    assert.equal(alertsGetJson.ok, true);
+
+    const alertPostRes = await fetch(`${baseUrl}/api/agent/dispatch-alerts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: 'Mang Ramon',
+        exitRamp: 'TPLEX Carmen Exit -> Meycauayan Dock 3',
+        floorBuyer: 'Bulacan Food Dehydrator',
+        pricePhpPerKg: 32.0,
+      }),
+    });
+    assert.equal(alertPostRes.status, 201);
+    const alertPostJson = await alertPostRes.json();
+    assert.equal(alertPostJson.ok, true);
+    assert.equal(alertPostJson.alert.channel, 'SMS_2G_AND_TELEGRAM');
+
+    const alertBadPriceRes = await fetch(`${baseUrl}/api/agent/dispatch-alerts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: 'Mang Ramon',
+        pricePhpPerKg: -10,
+      }),
+    });
+    assert.equal(alertBadPriceRes.status, 400);
+
+    const cropsRes = await fetch(`${baseUrl}/api/crops`);
+    assert.equal(cropsRes.status, 200);
+    const cropsJson = await cropsRes.json();
+    assert.equal(cropsJson.ok, true);
+    assert.equal(Object.keys(cropsJson.crops).length, 6);
+    assert.equal(Object.keys(cropsJson.settlementAssets).length, 3);
+
+    const weighBawasRes = await fetch(`${baseUrl}/api/agent/weighbridge-settle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifestTonnageKg: 8000,
+        actualWeighbridgeKg: 7400,
+        pricePhpPerKg: 32.0,
+      }),
+    });
+    assert.equal(weighBawasRes.status, 200);
+    const weighBawasJson = await weighBawasRes.json();
+    assert.equal(weighBawasJson.ok, true);
+    assert.equal(
+      weighBawasJson.weighbridgeSettlement.status,
+      'BAWAS_WEIGHT_DISCREPANCY_ALERT'
+    );
+
+    const weighInvalidRes = await fetch(`${baseUrl}/api/agent/weighbridge-settle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifestTonnageKg: 8000,
+        actualWeighbridgeKg: -500,
+      }),
+    });
+    assert.equal(weighInvalidRes.status, 400);
+
+    const insuranceRes = await fetch(`${baseUrl}/api/agent/insurance-quote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tonnageKg: 8000,
+        normalPricePhpPerKg: 45.0,
+        tempC: 34.2,
+        rulHours: 0.6,
+        etaManilaHours: 8.5,
+        highwayClosureHours: 7.5,
+      }),
+    });
+    assert.equal(insuranceRes.status, 200);
+    const insuranceJson = await insuranceRes.json();
+    assert.equal(insuranceJson.ok, true);
+    assert.equal(insuranceJson.quote.insuredCargoValuePhp, 360000);
+    assert.equal(
+      insuranceJson.quote.triggerStatus,
+      'PARAMETRIC_CLOSURE_PAYOUT_TRIGGERED'
+    );
+
+    const insuranceBadRes = await fetch(`${baseUrl}/api/agent/insurance-quote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tonnageKg: -1 }),
+    });
+    assert.equal(insuranceBadRes.status, 400);
   } finally {
+    app.locals.closeSseClients?.();
     await new Promise((resolve) => server.close(resolve));
+  }
+
+  if (!hadRuntimeStateBefore) {
+    assert.equal(
+      fs.existsSync(DEFAULT_STATE_FILE_PATH),
+      false,
+      'verify-all.js must not leave .runtime-state.json behind'
+    );
   }
 
   console.log(
@@ -388,6 +798,20 @@ async function runVerification() {
     'brand-partner-x',
     'When a highland vegetable truck is delayed mid-highway',
     'console-wallet-pill-btn',
+    'customTempInput',
+    'customRhInput',
+    'switchTruckPreset',
+    'offtaker-tier-grid',
+    'selectBrokerOffTakerTier',
+    'downloadDriverSettlementCertificate',
+    'cropProfileSelect',
+    'settlementAssetSelect',
+    'replayBufferBtn',
+    'treasuryPolicyBadge',
+    'smsFailoverBtn',
+    'parametricInsuranceBadge',
+    'weighbridgeKgInput',
+    'webNfcStatusBadge',
   ];
 
   for (const marker of requiredHtmlMarkers) {
@@ -466,21 +890,41 @@ async function runVerification() {
     'apps/web/js/modal.js must enforce requireVeloWalletConnection'
   );
 
-  // Assert 100% Zero-Emoji rule across all frontend, server scripts, setup scripts, and README.md
-  const checkedFiles = [
-    { name: 'apps/web/index.html', content: htmlContent },
-    { name: 'apps/web/css/style.css', content: styleCssContent },
-    { name: 'apps/web/js/app.js', content: appJsContent },
-    { name: 'apps/web/js/modal.js', content: modalJsContent },
-    { name: 'apps/server/src/index.js', content: fs.readFileSync(path.join(MONOREPO_ROOT, 'apps/server/src/index.js'), 'utf8') },
-    { name: 'packages/agent/scripts/setup-testnet.js', content: fs.readFileSync(path.join(MONOREPO_ROOT, 'packages/agent/scripts/setup-testnet.js'), 'utf8') },
-    { name: 'README.md', content: fs.readFileSync(path.join(MONOREPO_ROOT, 'README.md'), 'utf8') },
+  // Assert 100% Zero-Emoji rule & 0 Stellar secret keys across ALL source/doc files in apps/, packages/, and README.md
+  function collectSourceFiles(dirPath) {
+    const out = [];
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...collectSourceFiles(fullPath));
+      } else if (/\.(js|html|css|ino|md)$/i.test(entry.name)) {
+        out.push(fullPath);
+      }
+    }
+    return out;
+  }
+
+  const allCheckedPaths = [
+    ...collectSourceFiles(path.join(MONOREPO_ROOT, 'apps')),
+    ...collectSourceFiles(path.join(MONOREPO_ROOT, 'packages')),
+    path.join(MONOREPO_ROOT, 'README.md'),
   ];
+  const checkedFiles = allCheckedPaths.map((absPath) => ({
+    name: path.relative(MONOREPO_ROOT, absPath),
+    content: fs.readFileSync(absPath, 'utf8'),
+  }));
+  assert.ok(checkedFiles.length >= 16, 'Expected at least 16 source/doc files in zero-emoji scan');
   for (const file of checkedFiles) {
     const emojiMatches = file.content.match(/\p{Extended_Pictographic}/ug);
     assert.ok(
       !emojiMatches || emojiMatches.length === 0,
       `${file.name} must contain 0 emojis! Found: ${(emojiMatches || []).join(' ')}`
+    );
+    const secretMatches = file.content.match(/\bS[A-Z2-7]{55}\b/g);
+    assert.ok(
+      !secretMatches || secretMatches.length === 0,
+      `${file.name} must contain 0 Stellar secret keys!`
     );
   }
 

@@ -4,13 +4,125 @@
 
 window.currentBrokerBid = 33.5;
 window.currentBrokerHub = "Urdaneta Wholesale Bagsakan";
+window.selectedBrokerOffer = {
+    tierId: "bulacan-dehydrator",
+    buyerName: "Bulacan Food Dehydrator (Meycauayan Dock 3)",
+    hubName: "Meycauayan Weighbridge Dock 3, Bulacan",
+    pricePhpPerKg: 32.0,
+    amountXlm: "25.60",
+    grossPhp: 256000
+};
 window.pendingDiversionOffer = {
     buyer: "Bulacan Food Dehydrator (Contracted Floor)",
     pricePerKg: 32.0
 };
 
+const BROKER_OFF_TAKER_TIERS = {
+    "bulacan-dehydrator": {
+        id: "bulacan-dehydrator",
+        buyerName: "Bulacan Food Dehydrator (Meycauayan Dock 3)",
+        hubName: "Meycauayan Weighbridge Dock 3, Bulacan",
+        hubOption: "Bulacan Food Dehydrator (Meycauayan Dock 3)",
+        pricePhpPerKg: 32.0
+    },
+    "urdaneta-broker": {
+        id: "urdaneta-broker",
+        buyerName: "Urdaneta Accredited Broker (Sealed Bid)",
+        hubName: "Urdaneta Wholesale Bagsakan",
+        hubOption: "Urdaneta Wholesale Bagsakan",
+        pricePhpPerKg: 33.5
+    },
+    "dti-kadiwa": {
+        id: "dti-kadiwa",
+        buyerName: "DTI e-Kadiwa / LGU Feeding Hub",
+        hubName: "DTI e-Kadiwa Regional Depot",
+        hubOption: "DTI e-Kadiwa Regional Depot",
+        pricePhpPerKg: 24.0
+    },
+    "feed-mill": {
+        id: "feed-mill",
+        buyerName: "Central Luzon Livestock Feed Mill",
+        hubName: "Central Luzon Feed Mill (San Fernando)",
+        hubOption: "Central Luzon Feed Mill (San Fernando)",
+        pricePhpPerKg: 12.0
+    }
+};
+
+function updateBrokerCheckoutPreview(buyerName, pricePhpPerKg, hubName) {
+    const tonnage = (window.currentSimState && window.currentSimState.tonnageKg) || 8000;
+    const price = parseFloat(pricePhpPerKg) || 32.0;
+    const grossPhp = Math.round(price * tonnage);
+    const amountXlm = (grossPhp / 10000).toFixed(2);
+
+    window.selectedBrokerOffer = {
+        ...(window.selectedBrokerOffer || {}),
+        buyerName: buyerName || "Bulacan Food Dehydrator (Meycauayan Dock 3)",
+        hubName: hubName || buyerName || "Meycauayan Weighbridge Dock 3, Bulacan",
+        pricePhpPerKg: price,
+        amountXlm,
+        grossPhp
+    };
+
+    const buyerLabelEl = document.getElementById("brokerSelectedBuyerLabel");
+    if (buyerLabelEl) buyerLabelEl.innerText = window.selectedBrokerOffer.buyerName;
+
+    const priceLabelEl = document.getElementById("brokerSelectedPriceLabel");
+    if (priceLabelEl) priceLabelEl.innerText = `₱${price.toFixed(2)} / kg`;
+
+    const xlmEl = document.getElementById("brokerCheckoutAmountXlm");
+    if (xlmEl) xlmEl.innerText = `${amountXlm} XLM`;
+
+    const phpEl = document.getElementById("brokerCheckoutGrossPhp");
+    if (phpEl) phpEl.innerText = `${formatPeso(grossPhp)} Gross`;
+
+    const payBtnEl = document.getElementById("brokerPayBtn");
+    if (payBtnEl) payBtnEl.innerText = `Pay ${amountXlm} XLM via Velo Checkout`;
+
+    const infoEl = document.getElementById("brokerVeloSessionInfo");
+    if (infoEl) {
+        infoEl.innerText = `Locks ${formatPeso(grossPhp)} (${amountXlm} XLM) in escrow for ${window.selectedBrokerOffer.buyerName} and unlocks Dock NFC delivery.`;
+    }
+}
+window.updateBrokerCheckoutPreview = updateBrokerCheckoutPreview;
+
+function selectBrokerOffTakerTier(tierId) {
+    const tier = BROKER_OFF_TAKER_TIERS[tierId] || BROKER_OFF_TAKER_TIERS["bulacan-dehydrator"];
+    window.selectedBrokerOffer = {
+        ...tier
+    };
+
+    document.querySelectorAll(".offtaker-tier-card").forEach((card) => {
+        card.classList.toggle("is-selected", card.getAttribute("data-tier-id") === tier.id);
+    });
+
+    const hubSelect = document.getElementById("bidHubSelect");
+    if (hubSelect && tier.hubOption) {
+        hubSelect.value = tier.hubOption;
+    }
+
+    const priceInput = document.getElementById("bidPriceInput");
+    if (priceInput) {
+        priceInput.value = tier.pricePhpPerKg.toFixed(1);
+    }
+    updateBidTotalPreview();
+    updateBrokerCheckoutPreview(tier.buyerName, tier.pricePhpPerKg, tier.hubName);
+}
+window.selectBrokerOffTakerTier = selectBrokerOffTakerTier;
+
 function formatPeso(amount) {
     return "₱" + Math.round(amount).toLocaleString("en-PH");
+}
+
+function escapeModalHtml(str) {
+    if (typeof window !== "undefined" && typeof window.escapeHtml === "function") {
+        return window.escapeHtml(str);
+    }
+    return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
 }
 
 function openModal(customBuyer, customPricePerKg) {
@@ -53,7 +165,7 @@ function openModal(customBuyer, customPricePerKg) {
                 : `<strong style="color:#d97706;">Net Salvage: ${formatPeso(netPayout)} (${netXlm} XLM · Avoids Landfill Loss)</strong>`;
 
         bodyEl.innerHTML =
-            `Reroute <strong>Truck #BGT-402 (8,000 kg Cabbage)</strong> to <strong>${buyer}</strong> at <strong>₱${price.toFixed(2)}/kg</strong>?<br><br>` +
+            `Reroute <strong>Truck #BGT-402 (8,000 kg Cabbage)</strong> to <strong>${escapeModalHtml(buyer)}</strong> at <strong>₱${price.toFixed(2)}/kg</strong>?<br><br>` +
             `• Velo Off-Taker Checkout: <strong>${formatPeso(gross)} (${grossXlm} XLM)</strong><br>` +
             `• Noir Driver Fuel/Toll Advance: <strong>-${formatPeso(fuelCost)} (${fuelXlm} XLM to Mang Ramon)</strong><br>` +
             `• AWITEN 4.5% Clearing Fee: <strong>-${formatPeso(platformFee)}</strong><br>` +
@@ -122,8 +234,9 @@ function updateBidTotalPreview() {
     const previewEl = document.getElementById("bidTotalPreview");
     if (!priceInput || !previewEl) return;
 
+    const tonnage = (window.currentSimState && window.currentSimState.tonnageKg) || 8000;
     const price = parseFloat(priceInput.value) || 0;
-    const totalPhp = Math.round(price * 8000);
+    const totalPhp = Math.round(price * tonnage);
     const totalXlm = (totalPhp / 10000).toFixed(2);
     previewEl.innerText = `${formatPeso(totalPhp)} · ${totalXlm} XLM`;
 }
@@ -143,14 +256,16 @@ function submitBrokerBid(event) {
     const bidPrice = parseFloat(priceInput.value);
     const hubName = hubSelect.value;
 
-    if (isNaN(bidPrice) || bidPrice < 32.0) {
+    if (isNaN(bidPrice) || bidPrice < 12.0) {
         if (typeof showNotification === "function") {
-            showNotification("Bid must meet or exceed the ₱32.00/kg Processor Floor.", "#dc2626");
+            showNotification("Bid must meet or exceed the ₱12.00/kg Biomass Salvage Floor.", "#dc2626");
         }
         return;
     }
 
-    const grossValue = Math.round(bidPrice * 8000);
+    const tonnage = (window.currentSimState && window.currentSimState.tonnageKg) || 8000;
+    const truckCode = (window.currentSimState && window.currentSimState.truckCode) || "BGT-402";
+    const grossValue = Math.round(bidPrice * tonnage);
     const grossXlm = (grossValue / 10000).toFixed(2);
     window.currentBrokerBid = bidPrice;
     window.currentBrokerHub = hubName;
@@ -169,8 +284,8 @@ function submitBrokerBid(event) {
     if (ledgerBody) {
         const tr = document.createElement("tr");
         tr.innerHTML = `
-            <td><strong>#BGT-402</strong> (8,000 kg Cabbage)</td>
-            <td>${hubName}</td>
+            <td><strong>#${escapeModalHtml(truckCode)}</strong> (${tonnage.toLocaleString("en-US")} kg)</td>
+            <td>${escapeModalHtml(hubName)}</td>
             <td><strong style="color:#1d4ed8;">₱${bidPrice.toFixed(2)} / kg</strong></td>
             <td><strong>${formatPeso(grossValue)} (${grossXlm} XLM)</strong></td>
             <td><span class="pill pill-blue">Your Leading Bid</span></td>
@@ -178,12 +293,15 @@ function submitBrokerBid(event) {
         ledgerBody.insertBefore(tr, ledgerBody.firstChild);
     }
 
+    // Update Velo Checkout card amount dynamically to match this winning bid
+    updateBrokerCheckoutPreview(hubName, bidPrice, hubName);
+
     priceInput.value = (bidPrice + 0.5).toFixed(1);
     updateBidTotalPreview();
 
     if (typeof showNotification === "function") {
         showNotification(
-            `[BID PLACED] Bid of ₱${bidPrice.toFixed(2)}/kg (${formatPeso(grossValue)} / ${grossXlm} XLM) placed. Synced to Fleet Console.`
+            `[BID PLACED] Bid of ₱${bidPrice.toFixed(2)}/kg (${formatPeso(grossValue)} / ${grossXlm} XLM) placed. Checkout card updated.`
         );
     }
 }

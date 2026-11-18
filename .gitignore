@@ -24,3 +24,8 @@ dist/
 build/
 .cache/
 /tmp/
+
+# Runtime State
+.runtime-state.json
+apps/server/.runtime-state.json
+*.tmp

@@ -173,6 +173,9 @@ export const VIAJERO_TRUCK_PRESETS = {
     baseRH: 86,
     minRH: 46,
     decayMultiplier: 1.0,
+    q10: 2.15,
+    normalPricePhpPerKg: 45.0,
+    divertPricePhpPerKg: 32.0,
     shieldedByFirewall: false,
   },
   bgt118: {
@@ -192,6 +195,9 @@ export const VIAJERO_TRUCK_PRESETS = {
     baseRH: 88,
     minRH: 68,
     decayMultiplier: 0.35,
+    q10: 2.30,
+    normalPricePhpPerKg: 42.0,
+    divertPricePhpPerKg: 30.0,
     shieldedByFirewall: true,
   },
   nvt309: {
@@ -211,6 +217,9 @@ export const VIAJERO_TRUCK_PRESETS = {
     baseRH: 84,
     minRH: 64,
     decayMultiplier: 0.45,
+    q10: 1.85,
+    normalPricePhpPerKg: 38.0,
+    divertPricePhpPerKg: 26.0,
     shieldedByFirewall: true,
   },
 };
@@ -265,6 +274,114 @@ export const RESCUE_OFF_TAKERS = [
     netCoopXlm: '8.72',
   },
 ];
+
+export const CROP_KINETICS_LIBRARY = {
+  scorpio_cabbage: {
+    id: 'scorpio_cabbage',
+    name: 'Scorpio Head Cabbage',
+    standard: 'PNS/BAFS 19:2018',
+    q10: 2.15,
+    baseRespMwPerKg: 28.0,
+    decayMultiplier: 1.0,
+    optimalTempC: [1, 4],
+    criticalTempC: 30.0,
+    normalPricePhpPerKg: 45.0,
+    divertPricePhpPerKg: 32.0,
+  },
+  wombok_pechay: {
+    id: 'wombok_pechay',
+    name: 'Chinese Cabbage (Wombok)',
+    standard: 'PNS/BAFS 38:2008',
+    q10: 2.30,
+    baseRespMwPerKg: 34.0,
+    decayMultiplier: 0.35,
+    optimalTempC: [0, 3],
+    criticalTempC: 28.0,
+    normalPricePhpPerKg: 42.0,
+    divertPricePhpPerKg: 30.0,
+  },
+  highland_carrots: {
+    id: 'highland_carrots',
+    name: 'Highland Carrots',
+    standard: 'PNS/BAFS 16:2005',
+    q10: 1.85,
+    baseRespMwPerKg: 24.0,
+    decayMultiplier: 0.45,
+    optimalTempC: [0, 5],
+    criticalTempC: 32.0,
+    normalPricePhpPerKg: 38.0,
+    divertPricePhpPerKg: 26.0,
+  },
+  iceberg_lettuce: {
+    id: 'iceberg_lettuce',
+    name: 'Benguet Iceberg Lettuce',
+    standard: 'PNS/BAFS 49:2007',
+    q10: 2.45,
+    baseRespMwPerKg: 38.0,
+    decayMultiplier: 1.25,
+    optimalTempC: [0, 2],
+    criticalTempC: 26.0,
+    normalPricePhpPerKg: 65.0,
+    divertPricePhpPerKg: 44.0,
+  },
+  roma_tomatoes: {
+    id: 'roma_tomatoes',
+    name: 'Highland Roma Tomatoes',
+    standard: 'PNS/BAFS 17:2005',
+    q10: 1.95,
+    baseRespMwPerKg: 26.0,
+    decayMultiplier: 0.85,
+    optimalTempC: [10, 13],
+    criticalTempC: 33.0,
+    normalPricePhpPerKg: 55.0,
+    divertPricePhpPerKg: 38.0,
+  },
+  la_trinidad_strawberries: {
+    id: 'la_trinidad_strawberries',
+    name: 'La Trinidad Strawberries',
+    standard: 'PNS/BAFS 142:2015',
+    q10: 2.65,
+    baseRespMwPerKg: 52.0,
+    decayMultiplier: 1.45,
+    optimalTempC: [0, 2],
+    criticalTempC: 24.0,
+    normalPricePhpPerKg: 180.0,
+    divertPricePhpPerKg: 115.0,
+  },
+};
+
+export const SETTLEMENT_ASSETS = {
+  XLM: {
+    code: 'XLM',
+    label: 'Stellar Testnet XLM (1 XLM = PHP 10,000 Scale)',
+    phpPerUnit: 10000,
+    network: 'testnet',
+    anchor: 'inhouse',
+  },
+  USDC: {
+    code: 'USDC',
+    label: 'Stellar Circle USDC (1 USDC = PHP 58.50)',
+    phpPerUnit: 58.5,
+    network: 'mainnet-ready',
+    anchor: 'circle-sep24',
+  },
+  PHPX: {
+    code: 'PHPX',
+    label: 'Regulated PH Peso Anchor (1 PHPX = PHP 1.00)',
+    phpPerUnit: 1.0,
+    network: 'mainnet-ready',
+    anchor: 'ph-rural-bank-sep24',
+  },
+};
+
+export const DEFAULT_TREASURY_POLICY = {
+  maxSingleTripXlm: 100.0,
+  minAutoApproveFloorRatio: 0.85,
+  maxShrinkageTolerancePct: 2.5,
+  fraudAlertShrinkagePct: 5.0,
+  coSignersRequired: 2,
+  treasurerRole: 'Benguet Co-op Multi-Sig Treasury',
+};
 
 export function getTestnetProofsPath() {
   return path.join(__dirname, 'testnet-proofs.json');

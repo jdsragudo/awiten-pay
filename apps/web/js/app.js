@@ -193,6 +193,30 @@ window.liveTestnetProofs = FALLBACK_TESTNET_PROOFS;
 window.autonomousAgentMode = true;
 window.hasTriggeredOracleHour3 = false;
 window.hasTriggeredDiversionHour45 = false;
+window.activeWorkflowStage = "STAGE_3_DISTRESS_DIVERT_READY";
+
+function syncWorkflowStepper(stage) {
+    const stageStr = String(stage || "STAGE_1").toUpperCase();
+    window.activeWorkflowStage = stageStr;
+
+    let stageNum = 1;
+    if (stageStr.includes("STAGE_5") || stageStr.includes("SETTLED")) stageNum = 5;
+    else if (stageStr.includes("STAGE_4") || stageStr.includes("ESCROW_LOCKED") || stageStr.includes("WEBHOOK")) stageNum = 4;
+    else if (stageStr.includes("STAGE_3") || stageStr.includes("DIVERT")) stageNum = 3;
+    else if (stageStr.includes("STAGE_2") || stageStr.includes("ORACLE")) stageNum = 2;
+    else stageNum = 1;
+
+    document.querySelectorAll(".pipeline-5row .pipeline-step").forEach((stepEl, idx) => {
+        const sIdx = Number(stepEl.getAttribute("data-stage") || idx + 1);
+        stepEl.classList.remove("is-completed", "is-active");
+        if (sIdx < stageNum || (stageNum === 5 && sIdx === 5)) {
+            stepEl.classList.add("is-completed");
+        } else if (sIdx === stageNum) {
+            stepEl.classList.add("is-active");
+        }
+    });
+}
+window.syncWorkflowStepper = syncWorkflowStepper;
 
 function toggleAutonomousAgentMode(checked) {
     window.autonomousAgentMode = Boolean(checked);
@@ -255,7 +279,9 @@ function updateWalletPillButtons() {
     const addr = window.connectedVeloWalletAddress;
     btns.forEach((btn) => {
         if (addr) {
-            btn.innerHTML = `<span class="status-dot status-dot-green"></span> Wallet: ${addr.slice(0, 4)}...${addr.slice(-4)}`;
+            const safePrefix = escapePartnerHtml(String(addr).slice(0, 4));
+            const safeSuffix = escapePartnerHtml(String(addr).slice(-4));
+            btn.innerHTML = `<span class="status-dot status-dot-green"></span> Wallet: ${safePrefix}...${safeSuffix}`;
             btn.classList.remove("btn-outline");
             btn.classList.add("btn-primary");
             btn.style.borderColor = "var(--brand-emerald)";
@@ -338,11 +364,24 @@ function appendTerminalLogUI(tag, message, timestamp) {
 
     const line = document.createElement("div");
     line.className = "agent-terminal-line";
-    line.innerHTML = `
-        <span class="agent-terminal-time">${timeStr}</span>
-        <span class="agent-terminal-tag ${tagClass}">[${tagUpper}]</span>
-        <span class="agent-terminal-msg">${message}</span>
-    `;
+
+    const timeSpan = document.createElement("span");
+    timeSpan.className = "agent-terminal-time";
+    timeSpan.textContent = timeStr;
+
+    const tagSpan = document.createElement("span");
+    tagSpan.className = `agent-terminal-tag ${tagClass}`;
+    tagSpan.textContent = `[${tagUpper}]`;
+
+    const msgSpan = document.createElement("span");
+    msgSpan.className = "agent-terminal-msg";
+    msgSpan.textContent = String(message ?? "");
+
+    line.appendChild(timeSpan);
+    line.appendChild(document.createTextNode(" "));
+    line.appendChild(tagSpan);
+    line.appendChild(document.createTextNode(" "));
+    line.appendChild(msgSpan);
 
     feed.appendChild(line);
     const body = document.getElementById("agentHudBody");
@@ -416,6 +455,7 @@ async function executeAutonomousOracleQueryUI() {
         });
         const data = await res.json();
         if (data && data.ok) {
+            syncWorkflowStepper("STAGE_2_X402_ORACLE");
             appendTerminalLogUI(
                 "PERCEIVE",
                 `Intercepted HTTP 402 challenge -> Autonomously paid 1.00 XLM (${(data.paymentTx || "").slice(0, 10)}...). Received: STALL_CONFIRMED (NLEX delay 3.5h, Bulacan Dock 3 ready).`
@@ -428,6 +468,8 @@ async function executeAutonomousOracleQueryUI() {
     } catch {
         // Static fallback
     }
+
+    syncWorkflowStepper("STAGE_2_X402_ORACLE");
 
     appendTerminalLogUI(
         "PERCEIVE",
@@ -729,6 +771,11 @@ function renderNoirVeloProofUI() {
         }
         if (txs.oracleQuery) {
             setHref(
+                "txLinkOracleQuery",
+                txs.oracleQuery.claimExplorerUrl || txs.oracleQuery.authorizeExplorerUrl,
+                `${(txs.oracleQuery.claimTxHash || txs.oracleQuery.authorizeTxHash || "").slice(0, 8)}...`
+            );
+            setHref(
                 "txLinkClearingFee",
                 txs.oracleQuery.claimExplorerUrl || txs.oracleQuery.authorizeExplorerUrl,
                 `${(txs.oracleQuery.claimTxHash || "").slice(0, 8)}...`
@@ -839,18 +886,25 @@ function renderNoirVeloProofUI() {
             }
         ];
 
+        const safeHref = (u) => {
+            const raw = String(u || "");
+            return /^https?:\/\//i.test(raw) ? escapePartnerHtml(raw) : "#";
+        };
         tbody.innerHTML = rows
             .filter((r) => r.txHash)
             .map((r) => {
-                const authLink = `<a href="${r.url}" target="_blank" rel="noopener" class="tx-pill-link">${r.claimHash ? "authorize: " : ""}${r.txHash.slice(0, 12)}... [Tx]</a>`;
+                const safeUrl = safeHref(r.url);
+                const safeClaimUrl = safeHref(r.claimUrl);
+                const safeTx = escapePartnerHtml(String(r.txHash).slice(0, 12));
+                const authLink = `<a href="${safeUrl}" target="_blank" rel="noopener" class="tx-pill-link">${r.claimHash ? "authorize: " : ""}${safeTx}... [Tx]</a>`;
                 const claimLink = r.claimHash
-                    ? ` <a href="${r.claimUrl}" target="_blank" rel="noopener" class="tx-pill-link">claim: ${r.claimHash.slice(0, 12)}... [Tx]</a>`
+                    ? ` <a href="${safeClaimUrl}" target="_blank" rel="noopener" class="tx-pill-link">claim: ${escapePartnerHtml(String(r.claimHash).slice(0, 12))}... [Tx]</a>`
                     : "";
                 return `
                     <tr>
-                        <td><strong>${r.stage}</strong></td>
-                        <td><code>${r.method}</code></td>
-                        <td><strong style="color:var(--brand-green);">${r.amount}</strong></td>
+                        <td><strong>${escapePartnerHtml(r.stage)}</strong></td>
+                        <td><code>${escapePartnerHtml(r.method)}</code></td>
+                        <td><strong style="color:var(--brand-green);">${escapePartnerHtml(r.amount)}</strong></td>
                         <td>${authLink}${claimLink}</td>
                     </tr>
                 `;
@@ -933,6 +987,7 @@ async function triggerAutonomousDiversionFlow(customBuyer, customPricePerKg, opt
                 statusBadge.className = "pill pill-amber";
             }
 
+            syncWorkflowStepper("STAGE_3_DIVERSION_EXECUTED");
             syncDriverAppViewForHour(4.5);
             if (data.connectedWalletTransfer?.explorerUrl) {
                 const advanceLink = document.getElementById("driverAdvanceTxLink");
@@ -977,20 +1032,31 @@ async function launchVeloCheckoutFromBroker() {
     if (!requireVeloWalletConnection("Launch Velo Checkout")) {
         return;
     }
+    const offer = window.selectedBrokerOffer || {};
     const bidPriceEl = document.getElementById("bidPriceInput");
     const hubEl = document.getElementById("bidHubSelect");
-    const pricePhpPerKg = bidPriceEl ? parseFloat(bidPriceEl.value) || 32.0 : 32.0;
-    const buyerName = hubEl ? hubEl.value : "Bulacan Food Dehydrator (Meycauayan Dock 3)";
+    const pricePhpPerKg = parseFloat(offer.pricePhpPerKg || (bidPriceEl ? bidPriceEl.value : 32.0)) || 32.0;
+    const buyerName = offer.buyerName || (hubEl ? hubEl.value : "Bulacan Food Dehydrator (Meycauayan Dock 3)");
+    const hubName = offer.hubName || buyerName;
+    const tonnageKg = (window.currentSimState && window.currentSimState.tonnageKg) || 8000;
 
     try {
         const res = await fetch("/api/velo/create-checkout", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ buyerName, hubName: buyerName, pricePhpPerKg })
+            body: JSON.stringify({ buyerName, hubName, pricePhpPerKg, tonnageKg })
         });
         const data = await res.json();
         if (data && data.ok) {
             const s = data.veloSession;
+            window.selectedBrokerOffer = {
+                ...offer,
+                buyerName: s.buyerName,
+                hubName: s.hubName,
+                pricePhpPerKg: s.pricePhpPerKg,
+                amountXlm: s.amountXlm,
+                grossPhp: s.grossPhp
+            };
             const infoEl = document.getElementById("brokerVeloSessionInfo");
             const badgeEl = document.getElementById("brokerVeloStatusBadge");
             if (badgeEl) {
@@ -998,7 +1064,7 @@ async function launchVeloCheckoutFromBroker() {
                 badgeEl.className = "pill pill-blue";
             }
             if (infoEl) {
-                infoEl.innerHTML = `Created Velo Checkout Session <code>${s.paymentIntentId}</code> for <strong>${s.amountXlm} XLM (₱${s.grossPhp.toLocaleString("en-PH")})</strong>. Click <strong>"Simulate Verified Velo Webhook"</strong> to lock buyer funds.`;
+                infoEl.innerHTML = `Created Velo Checkout Session <code>${escapePartnerHtml(s.paymentIntentId)}</code> for <strong>${escapePartnerHtml(s.amountXlm)} XLM (₱${s.grossPhp.toLocaleString("en-PH")})</strong>. Click <strong>"Confirm Payment Webhook"</strong> to lock buyer funds.`;
             }
             showNotification(
                 `[VELO] Checkout Session created: ${s.paymentIntentId} (${s.amountXlm} XLM)`
@@ -1009,7 +1075,9 @@ async function launchVeloCheckoutFromBroker() {
         // Static fallback
     }
 
-    showNotification("[VELO] Checkout Session created (25.60 XLM / ₱256,000 Floor).");
+    const fallbackGross = Math.round(pricePhpPerKg * tonnageKg);
+    const fallbackXlm = (fallbackGross / 10000).toFixed(2);
+    showNotification(`[VELO] Checkout Session created (${fallbackXlm} XLM / ₱${fallbackGross.toLocaleString("en-PH")} Floor).`);
 }
 window.triggerBrokerVeloCheckout = launchVeloCheckoutFromBroker;
 
@@ -1017,14 +1085,19 @@ async function simulateVerifiedVeloWebhookUI() {
     if (!requireVeloWalletConnection("Simulate Velo Webhook")) {
         return;
     }
+    const offer = window.selectedBrokerOffer || {};
+    const expectedXlm = offer.amountXlm || "25.60";
+    const expectedBuyer = offer.buyerName || "Bulacan Food Dehydrator (Contracted Floor)";
+
     try {
         const res = await fetch("/api/velo/simulate-webhook", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ amountXlm: "25.60" })
+            body: JSON.stringify({ amountXlm: expectedXlm, buyerName: expectedBuyer })
         });
         const data = await res.json();
         if (data && data.ok) {
+            syncWorkflowStepper("STAGE_4_BUYER_ESCROW_LOCKED");
             const sigEl = document.getElementById("uiLatestWebhookSig");
             const veloBadge = document.getElementById("veloEscrowStatusBadge");
             const brokerBadge = document.getElementById("brokerVeloStatusBadge");
@@ -1048,11 +1121,11 @@ async function simulateVerifiedVeloWebhookUI() {
 
             appendTerminalLogUI(
                 "LIQUIDATE & ESCROW",
-                `Verified x-velo-signature (${data.webhookRecord?.eventId || 'payment.succeeded'}). Off-taker escrow locked (25.60 XLM); Driver NFC handoff unlocked.`
+                `Verified x-velo-signature (${data.webhookRecord?.eventId || 'payment.succeeded'}). Off-taker escrow locked (${expectedXlm} XLM); Driver NFC handoff unlocked.`
             );
 
             showNotification(
-                "[ESCROW] Verified x-velo-signature (payment.succeeded · 25.60 XLM). Driver NFC handoff unlocked."
+                `[ESCROW] Verified x-velo-signature (payment.succeeded · ${expectedXlm} XLM). Driver NFC handoff unlocked.`
             );
             return;
         }
@@ -1060,6 +1133,7 @@ async function simulateVerifiedVeloWebhookUI() {
         // Static fallback
     }
 
+    syncWorkflowStepper("STAGE_4_BUYER_ESCROW_LOCKED");
     const driverLockBadge = document.getElementById("driverBuyerLockBadge");
     if (driverLockBadge) {
         driverLockBadge.innerText = "BUYER ESCROW LOCKED VIA VELO";
@@ -1067,11 +1141,303 @@ async function simulateVerifiedVeloWebhookUI() {
     }
     appendTerminalLogUI(
         "LIQUIDATE & ESCROW",
-        "Verified x-velo-signature for 25.60 XLM. Off-taker escrow confirmed locked."
+        `Verified x-velo-signature for ${expectedXlm} XLM. Off-taker escrow confirmed locked.`
     );
     showNotification(
-        "[ESCROW] Verified x-velo-signature (payment.succeeded · 25.60 XLM). Driver NFC handoff unlocked."
+        `[ESCROW] Verified x-velo-signature (payment.succeeded · ${expectedXlm} XLM). Driver NFC handoff unlocked.`
     );
+}
+
+function updateTreasuryPolicyBadgeUI(guardrail, policy) {
+    const badge = document.getElementById("treasuryPolicyBadge");
+    if (!badge) return;
+    const isApproved = Boolean(policy?.treasurerApproved) || guardrail?.status === "COSIGNED_BY_TREASURER";
+    if (guardrail && guardrail.allowed === false) {
+        badge.className = "pill pill-amber";
+        badge.innerText = "Co-Sign Required";
+    } else if (isApproved) {
+        badge.className = "pill pill-green";
+        badge.innerText = "Co-Signed by Treasurer (2/2)";
+    } else {
+        badge.className = "pill pill-green";
+        badge.innerText = "Auto-Approved Within Policy";
+    }
+}
+
+function updateParametricInsuranceBadgeUI(quote) {
+    const badge = document.getElementById("parametricInsuranceBadge");
+    if (!badge || !quote) return;
+    if (quote.payoutTriggered) {
+        badge.className = "pill pill-amber";
+        badge.innerText = `Payout Triggered: ₱${Number(quote.parametricPayoutPhp || 0).toLocaleString("en-US")}`;
+    } else {
+        badge.className = "pill pill-blue";
+        badge.innerText = `Premium ${quote.premiumRatePct}% (₱${Number(quote.premiumPhp || 0).toLocaleString("en-US")})`;
+    }
+}
+
+function updateDriverSmsFailoverBannerUI(alert) {
+    const box = document.getElementById("driverSmsFailoverBox");
+    const textEl = document.getElementById("driverSmsFailoverText");
+    if (!box || !alert) return;
+    if (textEl) {
+        textEl.innerText = alert.message || `${alert.exitRamp} · ${alert.advanceXlm} XLM`;
+    }
+    const badgeEl = box.querySelector(".pill");
+    if (badgeEl) {
+        badgeEl.className = "pill pill-green";
+        badgeEl.innerText = "2G SMS + TELEGRAM SENT";
+    }
+}
+
+async function triggerDeadZoneReplayUI() {
+    const sim = window.currentSimState || {};
+    const presetId = sim.preset || "bgt402";
+    try {
+        const res = await fetch("/api/agent/replay-buffer", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                presetId,
+                startHour: 0.5,
+                endHour: 2.5,
+                stepHours: 0.5
+            })
+        });
+        const data = await res.json();
+        if (data && data.ok && data.replayResult) {
+            const count = data.replayResult.verifiedCount;
+            const latestEval = data.replayResult.latestEvaluation;
+            if (latestEval && typeof runAIAnalysis === "function") {
+                runAIAnalysis(
+                    latestEval.telemetry.freshness,
+                    latestEval.telemetry.hour,
+                    latestEval.telemetry.tempC,
+                    latestEval.telemetry.rhPercent
+                );
+            }
+            appendTerminalLogUI(
+                "PERCEIVE",
+                `Replayed ${count} LittleFS dead-zone ring-buffer frames (0.5h-2.5h) with HMAC-SHA256 verification.`
+            );
+            showNotification(`[REPLAY] Verified and replayed ${count} dead-zone telemetry frames.`);
+            return;
+        }
+    } catch {
+        // Offline fallback
+    }
+    appendTerminalLogUI(
+        "PERCEIVE",
+        "Replayed 5 LittleFS dead-zone ring-buffer frames (0.5h-2.5h) in offline fallback mode."
+    );
+    showNotification("[REPLAY] Replayed 5 dead-zone buffer frames (0.5h-2.5h).");
+}
+window.triggerDeadZoneReplayUI = triggerDeadZoneReplayUI;
+
+async function approveTreasuryCoSignUI() {
+    const sim = window.currentSimState || {};
+    const offerPrice = parseFloat(sim.divertPricePhpPerKg || 32.0);
+    try {
+        const res = await fetch("/api/agent/treasury-policy", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                treasurerApproved: true,
+                offerPricePhpPerKg: offerPrice,
+                floorPricePhpPerKg: 32.0,
+                driverAdvanceXlm: 6.5
+            })
+        });
+        const data = await res.json();
+        if (data && data.ok) {
+            updateTreasuryPolicyBadgeUI(data.guardrail, data.policy);
+            appendTerminalLogUI(
+                "SIGN & DISBURSE",
+                `Co-op Multi-Sig Treasury co-signed (${data.guardrail?.status || "COSIGNED_BY_TREASURER"}).`
+            );
+            showNotification("[TREASURY] Benguet Co-op Multi-Sig co-signed low-floor clearance.");
+            return;
+        }
+    } catch {
+        // Offline fallback
+    }
+    updateTreasuryPolicyBadgeUI(
+        { allowed: true, status: "COSIGNED_BY_TREASURER" },
+        { treasurerApproved: true }
+    );
+    showNotification("[TREASURY] Co-op Multi-Sig co-signed (offline preview).");
+}
+window.approveTreasuryCoSignUI = approveTreasuryCoSignUI;
+
+async function triggerSmsFailoverDispatchUI() {
+    const sim = window.currentSimState || {};
+    try {
+        const res = await fetch("/api/agent/dispatch-alerts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                recipient: sim.driverName || "Mang Ramon",
+                floorBuyer: sim.divertDestination || "Bulacan Food Dehydrator",
+                pricePhpPerKg: sim.divertPricePhpPerKg || 32.0
+            })
+        });
+        const data = await res.json();
+        if (data && data.ok && data.alert) {
+            updateDriverSmsFailoverBannerUI(data.alert);
+            appendTerminalLogUI(
+                "SIGN & DISBURSE",
+                `Dispatched 2G SMS & Telegram failover alert to ${data.alert.recipient} (${data.alert.exitRamp}).`
+            );
+            showNotification(`[FAILOVER] Sent 2G SMS + Telegram exit dispatch to ${data.alert.recipient}.`);
+            return;
+        }
+    } catch {
+        // Offline fallback
+    }
+    const fallbackAlert = {
+        recipient: sim.driverName || "Mang Ramon",
+        exitRamp: "TPLEX Carmen Exit -> Meycauayan Dock 3",
+        advanceXlm: "6.50",
+        message: `[AWITEN 2G FAILOVER] ${sim.truckCode || "BGT-402"}: Exit TPLEX Carmen -> Meycauayan Dock 3. 6.50 XLM advance ready.`
+    };
+    updateDriverSmsFailoverBannerUI(fallbackAlert);
+    showNotification("[FAILOVER] 2G SMS + Telegram failover alert queued.");
+}
+window.triggerSmsFailoverDispatchUI = triggerSmsFailoverDispatchUI;
+
+async function requestParametricInsuranceQuoteUI() {
+    const sim = window.currentSimState || {};
+    const h = parseFloat(sim.hour ?? 4.5);
+    const etaManilaHours = Math.max(0, 13.0 - h);
+    try {
+        const res = await fetch("/api/agent/insurance-quote", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                tonnageKg: sim.tonnageKg || 8000,
+                normalPricePhpPerKg: sim.normalPricePhpPerKg || 45.0,
+                tempC: sim.temp ?? 34.2,
+                rulHours: sim.rul ?? 1.5,
+                etaManilaHours,
+                highwayClosureHours: 6
+            })
+        });
+        const data = await res.json();
+        if (data && data.ok && data.quote) {
+            updateParametricInsuranceBadgeUI(data.quote);
+            appendTerminalLogUI(
+                "REASON",
+                `Parametric underwriting quote: ${data.quote.triggerStatus} (Premium ${data.quote.premiumRatePct}%, Stress ${data.quote.thermalDegreeHourStress} deg-hr).`
+            );
+            showNotification(
+                `[UNDERWRITING] Quote: ${data.quote.premiumRatePct}% premium (₱${Number(data.quote.premiumPhp).toLocaleString("en-US")}), ${data.quote.triggerStatus}.`
+            );
+            return;
+        }
+    } catch {
+        // Offline fallback
+    }
+    const fallbackQuote = {
+        premiumRatePct: 2.83,
+        premiumPhp: 10188,
+        payoutTriggered: true,
+        parametricPayoutPhp: 162000,
+        triggerStatus: "PARAMETRIC_CLOSURE_PAYOUT_TRIGGERED"
+    };
+    updateParametricInsuranceBadgeUI(fallbackQuote);
+    showNotification("[UNDERWRITING] Parametric coverage quote computed (offline preview).");
+}
+window.requestParametricInsuranceQuoteUI = requestParametricInsuranceQuoteUI;
+
+function initWebNfcStatus() {
+    const badge = document.getElementById("webNfcStatusBadge");
+    if (!badge) return;
+    if (typeof window !== "undefined" && "NDEFReader" in window) {
+        badge.innerText = "Web NFC (NDEFReader) + HMAC Active";
+        badge.className = "pill pill-green";
+    } else {
+        badge.innerText = "Web NFC (NDEFReader) / HMAC Dual Attestation Ready";
+        badge.className = "pill pill-green";
+    }
+}
+
+function initAgentSseStream() {
+    if (typeof window === "undefined" || typeof EventSource === "undefined") {
+        return;
+    }
+    try {
+        if (window.awitenSseSource) {
+            window.awitenSseSource.close();
+        }
+        const source = new EventSource("/api/agent/stream");
+        window.awitenSseSource = source;
+
+        source.addEventListener("telemetry", (evt) => {
+            try {
+                const payload = JSON.parse(evt.data || "{}");
+                if (payload.evaluation && payload.evaluation.telemetry) {
+                    const t = payload.evaluation.telemetry;
+                    appendTerminalLogUI(
+                        "PERCEIVE",
+                        `[SSE] ${payload.evaluation.presetId.toUpperCase()} @ ${Number(t.hour).toFixed(1)}h: ${Number(t.tempC).toFixed(1)}°C, RH ${Math.round(t.rhPercent)}%, F=${Number(t.freshness).toFixed(1)}%`
+                    );
+                }
+            } catch {
+                // Ignore malformed SSE payload
+            }
+        });
+
+        source.addEventListener("replay_buffer", (evt) => {
+            try {
+                const payload = JSON.parse(evt.data || "{}");
+                if (payload.lastReplaySummary) {
+                    appendTerminalLogUI(
+                        "PERCEIVE",
+                        `[SSE] Replay verified ${payload.lastReplaySummary.verifiedCount} frames.`
+                    );
+                }
+            } catch {
+                // Ignore
+            }
+        });
+
+        source.addEventListener("treasury_policy", (evt) => {
+            try {
+                const payload = JSON.parse(evt.data || "{}");
+                updateTreasuryPolicyBadgeUI(payload.guardrail, payload.policy);
+            } catch {
+                // Ignore
+            }
+        });
+
+        source.addEventListener("dispatch_alert", (evt) => {
+            try {
+                const payload = JSON.parse(evt.data || "{}");
+                if (payload.alert) {
+                    updateDriverSmsFailoverBannerUI(payload.alert);
+                }
+            } catch {
+                // Ignore
+            }
+        });
+
+        source.addEventListener("insurance_quote", (evt) => {
+            try {
+                const payload = JSON.parse(evt.data || "{}");
+                if (payload.quote) {
+                    updateParametricInsuranceBadgeUI(payload.quote);
+                }
+            } catch {
+                // Ignore
+            }
+        });
+
+        source.onerror = () => {
+            // Silently ignore when backend is offline or closing
+        };
+    } catch {
+        // Ignore EventSource init failure in static environments
+    }
 }
 
 async function confirmDriverNfcHandoff() {
@@ -1081,6 +1447,23 @@ async function confirmDriverNfcHandoff() {
     const receiptCard = document.getElementById("driverSettlementReceiptCard");
     const nfcBtn = document.getElementById("nfcHandoffBtn");
     const driverLockBadge = document.getElementById("driverBuyerLockBadge");
+    const weighbridgeInput = document.getElementById("weighbridgeKgInput");
+    const rawWeighbridge = weighbridgeInput ? parseFloat(weighbridgeInput.value) : 8000;
+    const actualWeighbridgeKg =
+        Number.isFinite(rawWeighbridge) && rawWeighbridge > 0 ? rawWeighbridge : 8000;
+
+    // Non-blocking Web NFC NDEFReader feature detection with automatic HMAC fallback
+    let nfcMethod = "HMAC_DUAL_ATTESTATION";
+    if (typeof window !== "undefined" && "NDEFReader" in window) {
+        try {
+            const ndef = new window.NDEFReader();
+            if (ndef && typeof ndef.scan === "function") {
+                nfcMethod = "WEB_NFC_NDEF_PLUS_HMAC";
+            }
+        } catch {
+            nfcMethod = "HMAC_DUAL_ATTESTATION";
+        }
+    }
 
     try {
         const res = await fetch("/api/agent/confirm-handoff", {
@@ -1090,20 +1473,35 @@ async function confirmDriverNfcHandoff() {
                 deviceSerial: "BGT-402-POD-ESP32S3",
                 dockSerial: "BULACAN-DOCK3-NFC-TERMINAL",
                 contractSetKey: window.activeContractSetKey,
-                walletAddress: window.connectedVeloWalletAddress
+                walletAddress: window.connectedVeloWalletAddress,
+                actualWeighbridgeKg,
+                nfcMethod
             })
         });
         const data = await res.json();
         if (data && data.ok) {
+            syncWorkflowStepper("STAGE_5_SETTLED_ON_CHAIN");
+            window.latestSettlementReceipt = data.receipt || null;
+            const settledXlm = data.receipt?.netPayoutXlm || "23.80";
+            const settledPhp = Number(data.receipt?.netPayoutPhp ?? 237980);
+            const wb = data.weighbridgeSettlement;
             if (driverLockBadge) {
                 driverLockBadge.innerText = "BUYER ESCROW LOCKED VIA VELO";
                 driverLockBadge.className = "pill pill-green";
             }
             if (nfcBtn) {
-                nfcBtn.innerText = "Dual NFC Tap Verified · 23.80 XLM Settled on Stellar Testnet";
+                nfcBtn.innerText = `Dual NFC Tap Verified · ${settledXlm} XLM Settled on Stellar Testnet`;
             }
             if (receiptCard) {
                 receiptCard.style.display = "block";
+                const heading = receiptCard.querySelector("h3");
+                if (heading) {
+                    const shrinkNote =
+                        wb && wb.shrinkageKg > 0
+                            ? ` (${wb.actualWeighbridgeKg} kg · ${wb.shrinkagePct}% bawas)`
+                            : "";
+                    heading.innerText = `₱${settledPhp.toLocaleString("en-US")} (${settledXlm} XLM) Paid to Benguet Co-op${shrinkNote}`;
+                }
             }
             if (data.receipt?.explorerUrl) {
                 const receiptLink = document.getElementById("receiptSettlementTxLink");
@@ -1114,11 +1512,11 @@ async function confirmDriverNfcHandoff() {
 
             appendTerminalLogUI(
                 "UNWIND & SETTLE",
-                "Verifying webhook & dual hardware proofs (BGT-402-POD-ESP32S3 + BULACAN-DOCK3-NFC-TERMINAL) -> Unwinding 36.00 XLM original buyer escrow, releasing 23.80 XLM net to Co-op, 1.15 XLM fee."
+                `Verifying webhook & dual hardware proofs (BGT-402-POD-ESP32S3 + BULACAN-DOCK3-NFC-TERMINAL, ${actualWeighbridgeKg} kg) -> Unwinding 36.00 XLM original buyer escrow, releasing ${settledXlm} XLM net to Co-op, ${data.receipt?.clearingFeeXlm || "1.15"} XLM fee.`
             );
 
             showNotification(
-                "[SETTLED] Dual NFC Dock Tap Verified. Released 23.80 XLM (₱237,980 net) from Noir payment_escrow to Benguet Highland Co-op."
+                `[SETTLED] Dual NFC Dock Tap Verified (${actualWeighbridgeKg} kg). Released ${settledXlm} XLM (₱${settledPhp.toLocaleString("en-US")} net) from Noir payment_escrow to Benguet Highland Co-op.`
             );
             return;
         }
@@ -1126,6 +1524,7 @@ async function confirmDriverNfcHandoff() {
         // Static fallback
     }
 
+    syncWorkflowStepper("STAGE_5_SETTLED_ON_CHAIN");
     if (nfcBtn) {
         nfcBtn.innerText = "Dual NFC Tap Verified · 23.80 XLM Settled on Stellar Testnet";
     }
@@ -1144,6 +1543,8 @@ async function confirmDriverNfcHandoff() {
 async function resetFullDemoState() {
     window.hasTriggeredOracleHour3 = false;
     window.hasTriggeredDiversionHour45 = false;
+    window.activeWorkflowStage = "STAGE_1_NORMAL_TRANSIT";
+    syncWorkflowStepper("STAGE_1_NORMAL_TRANSIT");
 
     try {
         await fetch("/api/agent/reset-demo", { method: "POST" });
@@ -1157,31 +1558,89 @@ async function resetFullDemoState() {
     if (receiptCard) receiptCard.style.display = "none";
     const nfcBtn = document.getElementById("nfcHandoffBtn");
     if (nfcBtn) {
-        nfcBtn.innerText = "Tap Bulacan Dock 3 NFC Terminal (BGT-402-POD)";
+        nfcBtn.innerText = "TAP DOCK NFC TO COMPLETE DELIVERY";
     }
     appendTerminalLogUI("PERCEIVE", "Reset route simulation to Hour 0.0 (BAPTC Loading Dock, 17.5°C).");
     showNotification("[RESET] Reset route simulation to Hour 0.0.");
 }
 
-function submitPartnerForm(event) {
+function escapePartnerHtml(str) {
+    return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+window.escapeHtml = escapePartnerHtml;
+
+function renderPartnerPipelineList(partners) {
+    const pipelineList = document.getElementById("partnerPipelineList");
+    if (!pipelineList || !Array.isArray(partners) || partners.length === 0) return;
+
+    pipelineList.innerHTML = partners
+        .map((p) => {
+            const org = escapePartnerHtml(p.orgName);
+            const role = escapePartnerHtml(p.role);
+            const corridor = escapePartnerHtml(p.corridor);
+            const capacity = escapePartnerHtml(p.capacity);
+            const meta = corridor ? `${role} · ${corridor} · ${capacity}` : `${role} · ${capacity}`;
+            return `<div>• <strong>${org}</strong> — ${meta}</div>`;
+        })
+        .join("");
+}
+
+async function loadCorridorPartners() {
+    try {
+        const res = await fetch("/api/partners");
+        const data = await res.json();
+        if (data && data.ok && Array.isArray(data.partners)) {
+            renderPartnerPipelineList(data.partners);
+        }
+    } catch {
+        // Keep static fallback list when server is offline
+    }
+}
+
+async function submitPartnerForm(event) {
     if (event) event.preventDefault();
 
     const orgEl = document.getElementById("partnerOrg");
     const roleEl = document.getElementById("partnerRole");
     const corridorEl = document.getElementById("partnerCorridor");
     const capacityEl = document.getElementById("partnerCapacity");
+    const contactEl = document.getElementById("partnerContact");
 
     const orgName = orgEl ? orgEl.value.trim() : "New Corridor Partner";
-    const roleName = roleEl ? roleEl.value : "Partner";
+    const role = roleEl ? roleEl.value : "Partner";
     const corridor = corridorEl ? corridorEl.value.trim() : "Northern Luzon";
     const capacity = capacityEl ? capacityEl.value.trim() : "";
+    const contact = contactEl ? contactEl.value.trim() : "N/A";
 
-    const pipelineList = document.getElementById("partnerPipelineList");
-    if (pipelineList) {
-        const item = document.createElement("div");
-        item.style.color = "#0b6e3b";
-        item.innerHTML = `• <strong>${orgName}</strong> — ${roleName} (${corridor} · ${capacity})`;
-        pipelineList.insertBefore(item, pipelineList.firstChild);
+    let persisted = false;
+    try {
+        const res = await fetch("/api/partners", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ orgName, role, corridor, capacity, contact })
+        });
+        const data = await res.json();
+        if (data && data.ok && Array.isArray(data.partners)) {
+            renderPartnerPipelineList(data.partners);
+            persisted = true;
+        }
+    } catch {
+        // Offline fallback handled below
+    }
+
+    if (!persisted) {
+        const pipelineList = document.getElementById("partnerPipelineList");
+        if (pipelineList) {
+            const item = document.createElement("div");
+            item.style.color = "#0b6e3b";
+            item.innerHTML = `• <strong>${escapePartnerHtml(orgName)}</strong> — ${escapePartnerHtml(role)} (${escapePartnerHtml(corridor)} · ${escapePartnerHtml(capacity)})`;
+            pipelineList.appendChild(item);
+        }
     }
 
     const form = document.getElementById("partnerForm");
@@ -1189,6 +1648,67 @@ function submitPartnerForm(event) {
 
     showNotification("[PARTNERSHIP] Inquiry Received for " + orgName + ". Added to Corridor Pipeline.");
 }
+
+async function downloadDriverSettlementCertificate() {
+    const s = window.currentSimState || {};
+    const proofs = window.liveTestnetProofs || FALLBACK_TESTNET_PROOFS;
+    const setKey = window.activeContractSetKey || "SDK_DEFAULT_2026_10_07";
+    const activeSet =
+        (proofs.contractSets && proofs.contractSets[setKey]) ||
+        FALLBACK_TESTNET_PROOFS.contractSets.SDK_DEFAULT_2026_10_07;
+
+    let auditData = null;
+    try {
+        const res = await fetch("/api/agent/audit-report");
+        const json = await res.json();
+        if (json && json.ok) {
+            auditData = json;
+        }
+    } catch {
+        // Offline fallback
+    }
+
+    const shipmentId = (s.preset || "bgt402").toUpperCase();
+    const certificate = {
+        certificateType: "AWITEN-Pay Dual-Attested Driver & Co-op Settlement Certificate",
+        standard: auditData?.standard || "PNS/BAFS 19:2018 (Fresh Head Cabbage)",
+        generatedAt: auditData?.generatedAt || new Date().toISOString(),
+        shipmentId,
+        driverName: s.driverName || "Mang Ramon",
+        cargo: s.cargo || "8,000 kg Scorpio Head Cabbage",
+        stage: auditData?.stage || window.activeWorkflowStage || "STAGE_5_SETTLED_ON_CHAIN",
+        dualHardwareAttestation: {
+            truckPodSerial: proofs.deviceSerial,
+            truckPodDeviceHash: proofs.deviceHash,
+            dockTerminalSerial: proofs.dockDeviceSerial,
+            dockTerminalDeviceHash: proofs.dockDeviceHash
+        },
+        driverAdvanceReceipt:
+            auditData?.driverAdvanceReceipt || activeSet.transactions?.driverAdvance || null,
+        activeVeloSession: auditData?.activeVeloSession || null,
+        coopSettlementReceipt:
+            auditData?.coopSettlementReceipt ||
+            window.latestSettlementReceipt ||
+            activeSet.transactions?.coopSettlement ||
+            null,
+        verifiedWebhooks: auditData?.verifiedWebhooks || [],
+        activeContractSet: setKey,
+        stellarTestnetContracts: activeSet.contracts
+    };
+
+    const blob = new Blob([JSON.stringify(certificate, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `AWITEN_Pay_Settlement_Certificate_${shipmentId}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+
+    showNotification("[CERTIFICATE] Downloaded Dual-Attested Driver & Co-op Settlement Certificate (JSON).");
+}
+window.downloadDriverSettlementCertificate = downloadDriverSettlementCertificate;
 
 function exportTelemetryReport() {
     const s = window.currentSimState || {};
@@ -1292,8 +1812,12 @@ document.addEventListener("DOMContentLoaded", () => {
     updateClocks();
     renderNoirVeloProofUI();
     initVeloWalletComponent();
+    initWebNfcStatus();
     updatePublicNavbarSessionUI();
     loadInitialTerminalLogs();
+    loadCorridorPartners();
+    syncWorkflowStepper(window.activeWorkflowStage);
+    initAgentSseStream();
 
     // Hydrate from live Express backend if available
     fetch("/api/agent/state")
@@ -1301,8 +1825,32 @@ document.addEventListener("DOMContentLoaded", () => {
         .then((data) => {
             if (data && data.testnetProofs) {
                 window.liveTestnetProofs = data.testnetProofs;
-                if (data.workflow && data.workflow.activeContractSet) {
-                    window.activeContractSetKey = data.workflow.activeContractSet;
+                if (data.workflow) {
+                    if (data.workflow.activeContractSet) {
+                        window.activeContractSetKey = data.workflow.activeContractSet;
+                    }
+                    if (data.workflow.stage) {
+                        syncWorkflowStepper(data.workflow.stage);
+                    }
+                    if (data.workflow.treasuryPolicy) {
+                        updateTreasuryPolicyBadgeUI(null, data.workflow.treasuryPolicy);
+                    }
+                    if (data.workflow.parametricInsuranceQuote) {
+                        updateParametricInsuranceBadgeUI(data.workflow.parametricInsuranceQuote);
+                    }
+                    if (Array.isArray(data.workflow.dispatchAlerts) && data.workflow.dispatchAlerts[0]) {
+                        updateDriverSmsFailoverBannerUI(data.workflow.dispatchAlerts[0]);
+                    }
+                    if (data.workflow.activeCropId && window.currentSimState) {
+                        window.currentSimState.cropId = data.workflow.activeCropId;
+                        const cropSelect = document.getElementById("cropProfileSelect");
+                        if (cropSelect) cropSelect.value = data.workflow.activeCropId;
+                    }
+                    if (data.workflow.activeSettlementAsset && window.currentSimState) {
+                        window.currentSimState.settlementAsset = data.workflow.activeSettlementAsset;
+                        const assetSelect = document.getElementById("settlementAssetSelect");
+                        if (assetSelect) assetSelect.value = data.workflow.activeSettlementAsset;
+                    }
                 }
                 renderNoirVeloProofUI();
             }
