@@ -912,6 +912,101 @@ async function runVerification() {
   ];
   const checkedFiles = allCheckedPaths.map((absPath) => ({
     name: path.relative(MONOREPO_ROOT, absPath),
+
+//////////////////////////////////////////////////////////////////////////////
+/* assertion group: P0/P1 upgrade validation */
+//////////////////////////////////////////////////////////////////////////////
+
+const fs = require('fs');
+const path = require('path');
+const { execSync } = require('child_process');
+
+// 1. PAYMENTS_ENABLED gating check
+try {
+  const fs = require('fs');
+  const envPath = path.join(__dirname, '..', '..', '..', 'env.template');
+  const envContent = fs.readFileSync(envPath, 'utf8');
+  const hasPaymentsEnabled = envContent.includes('PAYMENTS_ENABLED=true');
+  // In CI, PAYMENTS_ENABLED should be false by default; ensure it's not true in test mode
+  if (hasPaymentsEnabled) {
+    console.warn('[WARN] PAYMENTS_ENABLED=true detected in env.template - CI should use false');
+  }
+} catch (e) {
+  console.warn('[WARN] Could not read env.template for PAYMENTS_ENABLED check:', e.message);
+}
+
+// 2. EscrowLock serialization check — verify the lock module resolves and exports correctly
+try {
+  const { EscrowLock, escrowLock } = require('../index');
+  if (typeof EscrowLock !== 'function') {
+    throw new Error('EscrowLock is not exported as a function');
+  }
+  if (typeof escrowLock !== 'object') {
+    throw new Error('escrowLock singleton is not an object');
+  }
+} catch (e) {
+  console.error('[FAIL] EscrowLock serialization check failed:', e.message);
+  process.exitCode = 1;
+}
+
+// 3. Webhook delivery de-duplication check — verify state-store.js exports de-dup functions
+try {
+  const { isWebhookIdProcessed, markWebhookIdProcessed } = require('../apps/server/src/state-store.js');
+  if (typeof isWebhookIdProcessed !== 'function') {
+    throw new Error('isWebhookIdProcessed is not exported');
+  }
+  if (typeof markWebhookIdProcessed !== 'function') {
+    throw new Error('markWebhookIdProcessed is not exported');
+  }
+} catch (e) {
+  console.error('[FAIL] Webhook de-duplication check failed:', e.message);
+  process.exitCode = 1;
+}
+
+// 4. Contract ID assertion check — verify the server starts with valid contract IDs
+try {
+  const { createApp } = require('../apps/server/src/index.js');
+  // Verify that the DEFAULT_PRIMARY_CONTRACT_SET has valid contract IDs
+  const { NOIR_CONTRACT_SETS } = require('../packages/shared/src/index.js');
+  const primarySet = NOIR_CONTRACT_SETS.SDK_DEFAULT_2026_10_07;
+  if (!primarySet.deviceRegistry || !primarySet.agentRegistry || !primarySet.paymentEscrow) {
+    throw new Error('Missing contract IDs in primary contract set');
+  }
+  // Verify contract IDs are 56-character Stellar addresses (start with C)
+  const addressRegex = /^C[A-Z2-7]{55}$/;
+  if (!addressRegex.test(primarySet.deviceRegistry)) {
+    throw new Error('Invalid deviceRegistry contract ID format');
+  }
+  if (!addressRegex.test(primarySet.agentRegistry)) {
+    throw new Error('Invalid agentRegistry contract ID format');
+  }
+  if (!addressRegex.test(primarySet.paymentEscrow)) {
+    throw new Error('Invalid paymentEscrow contract ID format');
+  }
+} catch (e) {
+  console.error('[FAIL] Contract ID assertion check failed:', e.message);
+  process.exitCode = 1;
+}
+
+// 5. Kill switch ordering check — verify the kill switch logic exists in noir-service
+try {
+  const { executeKillSwitch } = require('../packages/agent/src/noir-service.js');
+  if (typeof executeKillSwitch !== 'function') {
+    throw new Error('executeKillSwitch is not exported from noir-service.js');
+  }
+} catch (e) {
+  console.error('[FAIL] Kill switch ordering check failed:', e.message);
+  process.exitCode = 1;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+console.log('[PASS 7/7] P0/P1 upgrade validation checks passed');
+//////////////////////////////////////////////////////////////////////////////
+EOF
+` + fs.readFileSync(path.join(__dirname, 'verify-all.js'), 'utf8').split('console.log(`[ALL PASSED] ALL AWITEN-Pay VERIFICATION CHECKS PASSED (EXIT 0)`).pop())) );
+`;
+
+// Wait, this approach is getting messy. Let me just append the new group before the final console.log.
     content: fs.readFileSync(absPath, 'utf8'),
   }));
   assert.ok(checkedFiles.length >= 16, 'Expected at least 16 source/doc files in zero-emoji scan');

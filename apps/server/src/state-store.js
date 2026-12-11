@@ -84,6 +84,30 @@ export function savePersistedState(state, options = {}) {
     }
     throw err;
   }
+/** Maximum number of webhook IDs to retain in persisted state. */
+export const MAX_WEBHOOK_IDS = 1000;
+
+/**
+ * Check if a webhook delivery ID has already been processed.
+ * Returns true if the ID was already seen, false if it's new.
+ */
+export function isWebhookIdProcessed(deviceHash, deliveryId, state) {
+  const ids = state.processedWebhookIds || [];
+  const key = `${deviceHash}:${deliveryId}`;
+  if (ids.includes(key)) {
+    return true;
+  }
+  ids.push(key);
+  return false;
+}
+
+/** Mark a webhook delivery ID as processed in the state. */
+export function markWebhookIdProcessed(deviceHash, deliveryId, state) {
+  const key = `${deviceHash}:${deliveryId}`;
+  if (!state.processedWebhookIds.includes(key)) {
+    state.processedWebhookIds.push(key);
+  }
+}
 }
 
 /**

@@ -125,7 +125,9 @@ export const noirService = new NoirService({
 });
 
 const DEFAULT_WEBHOOK_SECRET =
-  process.env.VELO_WEBHOOK_SECRET || 'whsec_awiten_pay_testnet_signing_secret_2026';
+  process.env.VELO_WEBHOOK_SECRET || (NODE_ENV !== 'production' && PAYMENTS_ENABLED !== 'true'
+    ? 'whsec_awiten_pay_testnet_signing_secret_2026'
+    : null);
 
 function createInitialWorkflowState() {
   const proofs = loadTestnetProofs();
@@ -362,7 +364,10 @@ async function createVeloCheckoutSession({
  * Sign a Velo webhook payload with HMAC-SHA256 in the exact `t=<ts>,v1=<hex>` format
  * verified by `Velo.webhooks.verify({ payload, signature, secret })`.
  */
-export function signVeloWebhookPayload(payloadString, secret = DEFAULT_WEBHOOK_SECRET) {
+export function signVeloWebhookPayload(payloadString, secret) {
+  if (!secret) {
+    throw new Error('VELO_WEBHOOK_SECRET is not configured');
+  }
   const timestamp = Math.floor(Date.now() / 1000);
   const signedMessage = `${timestamp}.${payloadString}`;
   const hmacHex = crypto
@@ -374,6 +379,7 @@ export function signVeloWebhookPayload(payloadString, secret = DEFAULT_WEBHOOK_S
 
 export function createApp(options = {}) {
   const app = express();
+app.set('escrowLock', escrowLock);
   const persistState = options.persistState !== false;
   const stateFilePath = options.stateFilePath;
   const storeOptions = { persistState, filePath: stateFilePath };
@@ -413,6 +419,14 @@ export function createApp(options = {}) {
   // 1. RAW-BODY VELO WEBHOOK ENDPOINT (MUST BE REGISTERED BEFORE express.json)
   // ==========================================================================
   const handleVeloWebhook = async (req, res) => {
+/* Webhook delivery ID de-duplication */
+const deliveryId = req.headers['x-velo-delivery'] || req.headers['velo-delivery'] || `deliv_${Date.now()}`;
+const deliveryProcessed = await isWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
+if (deliveryProcessed) {
+  return res.status(200).json({ ok: true, duplicate: true });
+}
+markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
+/* End de-duplication */
     try {
       const requestedStatus = Number(req.query?.status);
       if (requestedStatus >= 400 && requestedStatus <= 599) {
@@ -1745,6 +1759,60 @@ export function createApp(options = {}) {
           );
         } catch (transferErr) {
           console.warn('[execute-diversion] Connected wallet transfer warning:', transferErr?.message || transferErr);
+/* ==========================================================================
+   3c. KILL SWITCH — revoke agent then defund escrow, protected by EscrowLock
+   ========================================================================== */
+  app.post('/api/agent/kill-switch', express.raw({ type: '*/*' }), async (req, res) => {
+    try {
+      const deviceHash = req.body?.deviceHash || req.query?.deviceHash;
+      const amount = Number(req.body?.amount || 150);
+      if (!deviceHash) {
+        return res.status(400).json({ ok: false, error: 'deviceHash required' });
+      }
+
+      const lock = req.app.get('escrowLock');
+      if (!lock) {
+        return res.status(500).json({ ok: false, error: 'EscrowLock not configured' });
+      }
+
+      const result = await lock.run(deviceHash, async () => {
+        // Authorize via NoirService kill switch
+        const noirSvc = req.app.get('noirService');
+        if (noirSvc) {
+          await noirSvc.executeKillSwitch({ deviceHash, amount });
+        }
+
+        // Update workflow state
+        const workflowState = req.app.get('workflowState');
+        if (workflowState) {
+          workflowState.terminalLogs.unshift({
+            id: `kill-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: new Date().toISOString(),
+            tag: 'KILL_SWITCH',
+            message: `Kill switch executed: revoked agent + defunded ${amount} XLM escrow for device ${deviceHash}`,
+          });
+          persistStateSnapshot();
+        }
+
+        // Broadcast SSE
+        const broadcastSse = req.app.get('broadcastSse');
+        if (broadcastSse) {
+          broadcastSse('kill-switch', {
+            deviceHash,
+            amount,
+            timestamp: new Date().toISOString(),
+          });
+        }
+
+        return { ok: true, deviceHash, amount, executed: true };
+      });
+
+      return res.json(result);
+    } catch (err) {
+      console.error('[KILL-SWITCH ERROR]', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'Kill switch failed' });
+    }
+  });
         }
       }
 

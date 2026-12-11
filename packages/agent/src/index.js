@@ -12,4 +12,5 @@ export {
   CROP_KINETICS_LIBRARY,
   SETTLEMENT_ASSETS,
   DEFAULT_TREASURY_POLICY,
+  escrowLock, EscrowLock
 } from '../../shared/src/index.js';
