@@ -125,6 +125,10 @@ export const noirService = new NoirService({
 });
 
 const DEFAULT_WEBHOOK_SECRET =
+const DEFAULT_WEBHOOK_SECRET =
+  NODE_ENV === 'test'
+    ? process.env.VELO_WEBHOOK_SECRET || 'whsec_awiten_pay_dashboard_test_signing_secret'
+    : process.env.VELO_WEBHOOK_SECRET;
   process.env.VELO_WEBHOOK_SECRET || (NODE_ENV !== 'production' && PAYMENTS_ENABLED !== 'true'
     ? 'whsec_awiten_pay_testnet_signing_secret_2026'
     : null);
@@ -419,6 +423,12 @@ app.set('escrowLock', escrowLock);
   // 1. RAW-BODY VELO WEBHOOK ENDPOINT (MUST BE REGISTERED BEFORE express.json)
   // ==========================================================================
   const handleVeloWebhook = async (req, res) => {
+/* Return 503 if webhook secret is missing in production */
+if (NODE_ENV !== 'test' && !process.env.VELO_WEBHOOK_SECRET) {
+  return res.status(503).json({ ok: false, error: 'VELO_WEBHOOK_SECRET missing in production' });
+}
+
+/* End secret check */
 /* Webhook delivery ID de-duplication */
 const deliveryId = req.headers['x-velo-delivery'] || req.headers['velo-delivery'] || `deliv_${Date.now()}`;
 const deliveryProcessed = await isWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
@@ -472,6 +482,9 @@ markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
           );
       const rawBody = rawBodyBuffer.toString('utf8');
       const secret = process.env.VELO_WEBHOOK_SECRET || DEFAULT_WEBHOOK_SECRET;
+const secret = NODE_ENV === 'test'
+      ? process.env.VELO_WEBHOOK_SECRET || 'whsec_awiten_pay_dashboard_test_signing_secret'
+      : process.env.VELO_WEBHOOK_SECRET;
 
       console.log(`[VELO WEBHOOK INCOMING] Path: ${req.path} Method: ${req.method} Time: ${new Date().toISOString()}`);
       console.log(`  Signature header:`, signature || '(none)');
@@ -1760,6 +1773,74 @@ markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
         } catch (transferErr) {
           console.warn('[execute-diversion] Connected wallet transfer warning:', transferErr?.message || transferErr);
 /* ==========================================================================
+   3d. AUTHENTICATED KILL SWITCH — revoke agent then defund escrow
+   ========================================================================== */
+  app.post('/api/agent/kill-switch', express.raw({ type: '*/*' }), async (req, res) => {
+    // 1. Check KILL_SWITCH_SECRET — fail closed in production
+    const killSwitchSecret = process.env.KILL_SWITCH_SECRET;
+    if (!killSwitchSecret) {
+      return res.status(503).json({ ok: false, error: 'Kill switch secret not configured' });
+    }
+
+    // 2. Constant-time bearer token verification
+    const authHeader = req.headers.authorization || req.headers.Authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ ok: false, error: 'Missing or invalid bearer token' });
+    }
+    const providedToken = authHeader.substring('Bearer '.length);
+    const computedToken = crypto
+      .createHmac('sha256', killSwitchSecret)
+      .update('kill-switch-execution')
+      .digest('hex');
+    if (!crypto.timingSafeEqual(Buffer.from(providedToken), Buffer.from(computedToken))) {
+      return res.status(401).json({ ok: false, error: 'Invalid kill switch token' });
+    }
+
+    // 3. Execute kill switch via NoirService
+    const deviceHash = req.body?.deviceHash;
+    const amount = Number(req.body?.amount) || 150;
+
+    if (!deviceHash) {
+      return res.status(400).json({ ok: false, error: 'deviceHash required' });
+    }
+
+    const noirSvc = req.app.get('noirService');
+    let stepResults = { revoked: false, defunded: false };
+
+    try {
+      stepResults = await noirSvc.executeKillSwitch({ deviceHash, amount });
+    } catch (err) {
+      console.error('[KILL-SWITCH ERROR]', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'Kill switch failed' });
+    }
+
+    // 4. Persist killSwitch: true in state store
+    const workflowState = req.app.get('workflowState');
+    if (workflowState) {
+      workflowState.killSwitch = true;
+      persistStateSnapshot();
+    }
+
+    // 5. Broadcast SSE
+    const broadcastSse = req.app.get('broadcastSse');
+    if (broadcastSse) {
+      broadcastSse('kill-switch', {
+        deviceHash,
+        amount,
+        stepResults,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    return res.json({
+      ok: true,
+      deviceHash,
+      amount,
+      stepResults,
+      executed: true,
+    });
+  });
+/* ==========================================================================
    3c. KILL SWITCH — revoke agent then defund escrow, protected by EscrowLock
    ========================================================================== */
   app.post('/api/agent/kill-switch', express.raw({ type: '*/*' }), async (req, res) => {
@@ -1776,6 +1857,12 @@ markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
       }
 
       const result = await lock.run(deviceHash, async () => {
+// Check if kill switch is engaged
+if (workflowState && workflowState.killSwitch) {
+  return res.status(423).json({ ok: false, error: 'Service locked: kill switch engaged' });
+}
+
+/* Continue with diversion execution */
         // Authorize via NoirService kill switch
         const noirSvc = req.app.get('noirService');
         if (noirSvc) {
@@ -2005,6 +2092,9 @@ markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
           updatedAt: nowIso,
         },
       };
+const secret = NODE_ENV === 'test'
+      ? process.env.VELO_WEBHOOK_SECRET || 'whsec_awiten_pay_dashboard_test_signing_secret'
+      : process.env.VELO_WEBHOOK_SECRET;
 
       const rawPayload = JSON.stringify(payloadObj);
       const secret = process.env.VELO_WEBHOOK_SECRET || DEFAULT_WEBHOOK_SECRET;
