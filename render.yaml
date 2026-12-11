@@ -1,0 +1,7 @@
+service:
+  name: awiten-pay
+  env: node
+  plan: free
+  port: 3001
+  buildCommand: npm ci
+  startCommand: node apps/server/src/index.js
