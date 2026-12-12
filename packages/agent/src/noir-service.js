@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import {
   NoirAgentClient,
-import {\n  keypairSigner,\n  deviceHashScVal,\n  normalizeDeviceHash,\n  toStroops,\n  fromStroops,\n  verifyWebhookSignature as verifyNoirWebhookSignature,\n} from '@noirx402/agent-sdk';
   keypairSigner,
   deviceHashScVal,
   normalizeDeviceHash,
@@ -31,6 +30,20 @@ import {
 } from '../../shared/src/index.js';
 
 export { generateHardwareProof, verifyHardwareProof };
+
+/**
+ * Fail-closed guard for all live on-chain writes and testnet XLM transfers.
+ * Evaluated at call time so runtime env changes take effect immediately.
+ */
+export function assertPaymentsEnabled() {
+  if (process.env.PAYMENTS_ENABLED !== 'true') {
+    const err = new Error(
+      'On-chain payments are disabled (PAYMENTS_ENABLED is not set to "true").'
+    );
+    err.code = 'PAYMENTS_DISABLED';
+    throw err;
+  }
+}
 
 /**
  * Derive a deterministic 64-character hex SHA-256 deviceHash from any hardware serial.
@@ -83,26 +96,13 @@ export function createNoirClient(contractSetKey = DEFAULT_PRIMARY_CONTRACT_SET) 
  *      - driver toll/fuel advance (6.50 XLM)
  *      - AWITEN clearing fee (1.15 XLM)
  *      - co-op net settlement (23.80 XLM)
- *   6. Live read queries: getDeviceOwner, getPolicy, getEscrowBalance, getPendingBalance, checkPayment
+ *   6. Emergency kill switch (revokeAgent exempt from PAYMENTS_ENABLED, defundEscrow gated)
+ *   7. Live read queries: getDeviceOwner, getPolicy, getEscrowBalance, getPendingBalance, checkPayment
  */
 export class NoirService {
   constructor(options = {}) {
-/**
- * Assert that on-chain writes are permitted.
- * Throws with code 'PAYMENTS_DISABLED' when PAYMENTS_ENABLED !== 'true'.
- * revokeAgent is exempt — it must always be allowed for emergency stops.
- */
-  assertPaymentsEnabled(exemptKillSwitch = false) {
-    if (exemptKillSwitch) return; // kill switch always allowed
-    if (process.env.PAYMENTS_ENABLED !== 'true') {
-      const err = new Error('PAYMENTS_DISABLED: on-chain writes are disabled; set PAYMENTS_ENABLED=true to enable');
-      err.code = 'PAYMENTS_DISABLED';
-      throw err;
-    }
-  }
-
     this.contractSetKey = options.contractSetKey || DEFAULT_PRIMARY_CONTRACT_SET;
-    this.noir = createNoirClient(this.contractSetKey);
+    this.noir = options.noir || createNoirClient(this.contractSetKey);
     this.nativeAssetAddress = getNativeXlmSacAddress();
     this.verifyNoirWebhookSignature = verifyNoirWebhookSignature;
   }
@@ -113,9 +113,7 @@ export class NoirService {
    *    Requires wallet.require_auth() signed by the owner account.
    */
   async registerDeviceOnChain({ ownerSecret, deviceHash, agentPublicKey }) {
-async registerDeviceOnChain({ ownerSecret, deviceHash, agentPublicKey }) {
-    this.assertPaymentsEnabled();
-    const normalizedHash = normalizeDeviceHash(deviceHash);
+    assertPaymentsEnabled();
     const normalizedHash = normalizeDeviceHash(deviceHash);
     const existingOwner = await this.noir.getDeviceOwner(normalizedHash);
     const ownerKeypair = Keypair.fromSecret(ownerSecret);
@@ -162,9 +160,6 @@ async registerDeviceOnChain({ ownerSecret, deviceHash, agentPublicKey }) {
 
   /**
    * 2. Register an autonomous spending policy in agent_registry via @noirx402/agent-sdk:
-async registerAgentPolicy({ ownerSecret, deviceHash, agent, asset, maxAmount, expiresAt }) {
-    this.assertPaymentsEnabled();
-    const { hash } = await this.noir.execute(ownerSigner, {
    *    noir.execute(ownerSigner, { kind: 'registerAgent', deviceHash, agent, asset, maxAmount, expiresAt })
    */
   async registerAgentPolicy({
@@ -174,6 +169,7 @@ async registerAgentPolicy({ ownerSecret, deviceHash, agent, asset, maxAmount, ex
     maxAmountXlm = '100',
     expiresInHours = 72,
   }) {
+    assertPaymentsEnabled();
     const normalizedHash = normalizeDeviceHash(deviceHash);
     const ownerSigner = keypairSigner(ownerSecret);
     const expiresAt = new Date(Date.now() + expiresInHours * 3600 * 1000);
@@ -199,15 +195,13 @@ async registerAgentPolicy({ ownerSecret, deviceHash, agent, asset, maxAmount, ex
       expiresAt: expiresAt.toISOString(),
     };
   }
-async fundDeviceEscrow({ ownerSecret, deviceHash, amountXlm = '150' }) {
-    this.assertPaymentsEnabled();
-    const { hash } = await this.noir.execute(ownerSigner, {
 
   /**
    * 3. Pre-fund the device's operational/shipment escrow in payment_escrow:
    *    noir.execute(ownerSigner, { kind: 'fundEscrow', deviceHash, token, amount })
    */
   async fundDeviceEscrow({ ownerSecret, deviceHash, amountXlm = '150' }) {
+    assertPaymentsEnabled();
     const normalizedHash = normalizeDeviceHash(deviceHash);
     const ownerSigner = keypairSigner(ownerSecret);
     const amount = toStroops(amountXlm);
@@ -226,9 +220,6 @@ async fundDeviceEscrow({ ownerSecret, deviceHash, amountXlm = '150' }) {
       explorerUrl: formatExplorerTxUrl(hash),
       deviceHash: normalizedHash,
       amountXlm,
-async defundDeviceEscrow({ ownerSecret, deviceHash, amountXlm = '36.00' }) {
-    this.assertPaymentsEnabled();
-    const { hash } = await this.noir.execute(ownerSigner, {
       newEscrowBalanceXlm: fromStroops(balanceStroops),
     };
   }
@@ -237,10 +228,8 @@ async defundDeviceEscrow({ ownerSecret, deviceHash, amountXlm = '36.00' }) {
    * 4. Defund / unwind escrow from payment_escrow back to owner:
    *    noir.execute(ownerSigner, { kind: 'defundEscrow', deviceHash, token, amount })
    */
-async _authorizeAndClaim({ agentSecret, merchantSecret, deviceHash, amountXlm, purpose, nonce }) {
-    this.assertPaymentsEnabled();
-    const normalizedHash = normalizeDeviceHash(deviceHash);
   async defundDeviceEscrow({ ownerSecret, deviceHash, amountXlm = '36.00' }) {
+    assertPaymentsEnabled();
     const normalizedHash = normalizeDeviceHash(deviceHash);
     const ownerSigner = keypairSigner(ownerSecret);
     const amount = toStroops(amountXlm);
@@ -264,7 +253,7 @@ async _authorizeAndClaim({ agentSecret, merchantSecret, deviceHash, amountXlm, p
   }
 
   /**
-   * Internal helper to check policy + authorize + claim an autonomous disbursement
+   * Internal helper to check policy + authorize + claim an autonomous disbursement.
    */
   async _authorizeAndClaim({
     agentSecret,
@@ -274,6 +263,7 @@ async _authorizeAndClaim({ agentSecret, merchantSecret, deviceHash, amountXlm, p
     purpose,
     nonce,
   }) {
+    assertPaymentsEnabled();
     const normalizedHash = normalizeDeviceHash(deviceHash);
     const agentSigner = keypairSigner(agentSecret);
     const merchantSigner = keypairSigner(merchantSecret);
@@ -329,13 +319,11 @@ async _authorizeAndClaim({ agentSecret, merchantSecret, deviceHash, amountXlm, p
     amountXlm = '1.00',
     nonce,
   }) {
+    assertPaymentsEnabled();
     return this._authorizeAndClaim({
       agentSecret,
       merchantSecret: oracleMerchantSecret,
       deviceHash,
-async executeDriverAdvance({ agentSecret, driverSecret, deviceHash, amountXlm = '6.50', nonce }) {
-    this.assertPaymentsEnabled();
-    const normalizedHash = normalizeDeviceHash(deviceHash);
       amountXlm,
       purpose: 'x402_traffic_weather_oracle_query',
       nonce,
@@ -348,13 +336,11 @@ async executeDriverAdvance({ agentSecret, driverSecret, deviceHash, amountXlm = 
   async executeDriverAdvance({
     agentSecret,
     driverMerchantSecret,
-async executeClearingFee({ agentSecret, cofferSecret, deviceHash, amountXlm = '1.15', nonce }) {
-    this.assertPaymentsEnabled();
-    const normalizedHash = normalizeDeviceHash(deviceHash);
     deviceHash,
     amountXlm = '6.50',
     nonce,
   }) {
+    assertPaymentsEnabled();
     return this._authorizeAndClaim({
       agentSecret,
       merchantSecret: driverMerchantSecret,
@@ -373,11 +359,9 @@ async executeClearingFee({ agentSecret, cofferSecret, deviceHash, amountXlm = '1
     treasuryMerchantSecret,
     deviceHash,
     amountXlm = '1.15',
-async executeCoopSettlement({ agentSecret, coopMerchantSecret, deviceHash, amountXlm = '23.80', nonce }) {
-    this.assertPaymentsEnabled();
-    return this._authorizeAndClaim({
     nonce,
   }) {
+    assertPaymentsEnabled();
     return this._authorizeAndClaim({
       agentSecret,
       merchantSecret: treasuryMerchantSecret,
@@ -398,6 +382,7 @@ async executeCoopSettlement({ agentSecret, coopMerchantSecret, deviceHash, amoun
     amountXlm = '23.80',
     nonce,
   }) {
+    assertPaymentsEnabled();
     return this._authorizeAndClaim({
       agentSecret,
       merchantSecret: coopMerchantSecret,
@@ -409,65 +394,140 @@ async executeCoopSettlement({ agentSecret, coopMerchantSecret, deviceHash, amoun
   }
 
   /**
-   * 6. Client HTTP 402 challenge-response handler:
-   *    Calls GET /api/x402/route-weather-oracle, intercepts 402 Payment Required,
-   *    pays 1.00 XLM via @noirx402/agent-sdk, and retries with `x-noir-payment-tx`.
+   * 6. Emergency kill switch — executes in strict order:
+   *   Step 1: revokeAgent on agent_registry (ALWAYS allowed, even when PAYMENTS_ENABLED=false)
+   *   Step 2: defundEscrow on payment_escrow (gated by assertPaymentsEnabled(); validates amount
+   *           and defaults to the current escrow balance)
+   *
+   * Reads the owner secret strictly from process.env.OWNER_SECRET_KEY (never from request bodies).
+   * Returns per-step status so callers can distinguish full success vs. partial failure.
    */
-  /**\n   * Emergency kill switch — executes in strict order:\n   *   1. revokeAgent on agent_registry (device can no longer pay)\n   *   2. defundEscrow on payment_escrow (full balance returns to owner)\n   *   Each step checks current state so retries resume safely.\n   */\n  async executeKillSwitch({ deviceHash, amount = '150' }) {\n    const normalizedHash = normalizeDeviceHash(deviceHash);\n    const existingPolicy = await this.noir.getPolicy(normalizedHash);\n    \n    // Step 1: Revoke the agent — device can no longer authorize payments\n    if (existingPolicy) {\n      try {\n        await this.noir.execute(keypairSigner(process.env.AGENT_SECRET_KEY!), {\n          kind: 'revokeAgent',\n          deviceHash: normalizedHash,\n        });\n        console.log(`Kill switch: agent revoked for device ${deviceHash}`);\n      } catch (err) {\n        console.warn(`Kill switch: revokeAgent failed`, err);\n      }\n    }\n    \n    // Step 2: Defund the escrow — full balance returns to owner\n    try {\n      await this.defundDeviceEscrow({ ownerSecret: process.env.AGENT_SECRET_KEY!, deviceHash, amount });\n      console.log(`Kill switch: escrow defunded for device ${deviceHash}`);\n    } catch (err) {\n      console.warn(`Kill switch: defundEscrow failed`, err);\n    }\n  }\n\n  /**\n   * 6. Client HTTP 402 challenge-response handler:\n   *    Calls GET /api/x402/route-weather-oracle, intercepts 402 Payment Required,\n   *    pays 1.00 XLM via @noirx402/agent-sdk, and retries with `x-noir-payment-tx`.\n   */\n  async fetchOracleWith402Payment({\n
-/**
- * Emergency kill switch — executes in strict order:
- *   1. revokeAgent on agent_registry (device can no longer pay)
- *      — ALWAYS executes, even when PAYMENTS_ENABLED=false, so emergency stops are never blocked.
- *   2. defundEscrow on payment_escrow (full balance returns to owner)
- *      — gated by assertPaymentsEnabled(); amount defaults to current escrow balance;
- *        returns per-step results { revoked, defunded, ... }.
- *   Each step checks current state so retries resume safely.
- */
-  async executeKillSwitch({ deviceHash, amount }) {
-    const normalizedHash = normalizeDeviceHash(deviceHash);
-    const existingPolicy = await this.noir.getPolicy(normalizedHash);
-    const stepResults = { revoked: false, defunded: false };
+  async executeKillSwitch({ deviceHash, amount } = {}) {
+    const ownerSecret = process.env.OWNER_SECRET_KEY;
+    if (!ownerSecret) {
+      const err = new Error('OWNER_SECRET_KEY is not configured');
+      err.code = 'OWNER_SECRET_MISSING';
+      throw err;
+    }
 
-    // Step 1: Revoke the agent — ALWAYS allowed for emergency stops
-    if (existingPolicy) {
-      try {
-        await this.noir.execute(keypairSigner(process.env.AGENT_SECRET_KEY!), {
+    const normalizedHash = normalizeDeviceHash(
+      deviceHash || computeDeviceHashHex(TRUCK_POD_DEVICE_SERIAL)
+    );
+    const ownerSigner = keypairSigner(ownerSecret);
+
+    const steps = {
+      revokeAgent: {
+        ok: false,
+        skipped: false,
+        txHash: null,
+        explorerUrl: null,
+        error: null,
+      },
+      defundEscrow: {
+        ok: false,
+        skipped: false,
+        txHash: null,
+        explorerUrl: null,
+        amountXlm: null,
+        error: null,
+        code: null,
+      },
+    };
+
+    // Step 1: revokeAgent — intentionally exempt from assertPaymentsEnabled()
+    try {
+      const existingPolicy = await this.noir.getPolicy(normalizedHash);
+      if (existingPolicy) {
+        const revokeRes = await this.noir.execute(ownerSigner, {
           kind: 'revokeAgent',
           deviceHash: normalizedHash,
         });
-        stepResults.revoked = true;
-        console.log(`Kill switch: agent revoked for device ${deviceHash}`);
-      } catch (err) {
-        console.warn(`Kill switch: revokeAgent failed`, err);
+        steps.revokeAgent.ok = true;
+        steps.revokeAgent.txHash = revokeRes?.hash || null;
+        steps.revokeAgent.explorerUrl = revokeRes?.hash
+          ? formatExplorerTxUrl(revokeRes.hash)
+          : null;
+      } else {
+        steps.revokeAgent.ok = true;
+        steps.revokeAgent.skipped = true;
       }
-    } else {
-      stepResults.revoked = true; // no policy = nothing to revoke, count as success
-    }
-
-    // Step 2: Defund the escrow — gated by payments enable check
-    try {
-      await this.assertPaymentsEnabled(); // throws PAYMENTS_DISABLED if not enabled
-      const currentBalance = await this.noir.getEscrowBalance(normalizedHash);
-      const advanceAmount = amount || fromStroops(currentBalance).toString();
-      await this.defundDeviceEscrow({ ownerSecret: process.env.AGENT_SECRET_KEY!, deviceHash, amountXlm: advanceAmount });
-      stepResults.defunded = true;
-      console.log(`Kill switch: escrow defunded for device ${deviceHash}`);
     } catch (err) {
-      console.warn(`Kill switch: defundEscrow failed`, err);
-      // Return HTTP 500 on partial failure — revoke already happened, defund failed
-      const err500 = new Error('Kill switch partial failure: revoke executed but defund failed');
-      err500.code = 'KILL_SWITCH_PARTIAL';
-      throw err500;
+      steps.revokeAgent.ok = false;
+      steps.revokeAgent.error = err?.message || String(err);
     }
 
-    return stepResults;
+    // Step 2: defundEscrow — strictly gated by assertPaymentsEnabled()
+    try {
+      assertPaymentsEnabled();
+
+      let targetAmountXlm;
+      if (amount !== undefined && amount !== null && amount !== '') {
+        if (typeof amount === 'boolean') {
+          throw new Error('Invalid kill switch amount: must be a positive finite number');
+        }
+        const parsedAmount = Number(amount);
+        if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+          throw new Error('Invalid kill switch amount: must be a positive finite number');
+        }
+        targetAmountXlm = String(amount);
+      } else {
+        const balanceStroops = await this.noir.getEscrowBalance(normalizedHash);
+        const balanceBigInt = BigInt(balanceStroops || 0n);
+        if (balanceBigInt <= 0n) {
+          steps.defundEscrow.ok = true;
+          steps.defundEscrow.skipped = true;
+          steps.defundEscrow.amountXlm = '0';
+          return {
+            ok: steps.revokeAgent.ok && steps.defundEscrow.ok,
+            deviceHash: normalizedHash,
+            revoked: steps.revokeAgent.ok,
+            defunded: steps.defundEscrow.ok,
+            steps,
+          };
+        }
+        targetAmountXlm = fromStroops(balanceBigInt);
+      }
+
+      const defundRes = await this.defundDeviceEscrow({
+        ownerSecret,
+        deviceHash: normalizedHash,
+        amountXlm: targetAmountXlm,
+      });
+      steps.defundEscrow.ok = true;
+      steps.defundEscrow.txHash = defundRes.txHash;
+      steps.defundEscrow.explorerUrl = defundRes.explorerUrl;
+      steps.defundEscrow.amountXlm = targetAmountXlm;
+      steps.defundEscrow.newEscrowBalanceXlm = defundRes.newEscrowBalanceXlm;
+    } catch (err) {
+      steps.defundEscrow.ok = false;
+      steps.defundEscrow.error = err?.message || String(err);
+      steps.defundEscrow.code = err?.code || null;
+    }
+
+    const revoked = Boolean(steps.revokeAgent.ok);
+    const defunded = Boolean(steps.defundEscrow.ok);
+
+    return {
+      ok: revoked && defunded,
+      deviceHash: normalizedHash,
+      revoked,
+      defunded,
+      steps,
+    };
   }
+
+  /**
+   * 7. Client HTTP 402 challenge-response handler:
+   *    Calls GET /api/x402/route-weather-oracle, intercepts 402 Payment Required,
+   *    pays 1.00 XLM via @noirx402/agent-sdk, and retries with `x-noir-payment-tx`.
+   */
   async fetchOracleWith402Payment({
     baseUrl = 'http://127.0.0.1:3001',
     agentSecret,
     oracleMerchantSecret,
     deviceHash = computeDeviceHashHex(TRUCK_POD_DEVICE_SERIAL),
   } = {}) {
+    assertPaymentsEnabled();
     const oracleUrl = `${baseUrl}/api/x402/route-weather-oracle`;
     const initialRes = await fetch(oracleUrl);
 
@@ -519,7 +579,7 @@ async executeCoopSettlement({ agentSecret, coopMerchantSecret, deviceHash, amoun
   }
 
   /**
-   * 7. Query live on-chain state from Soroban RPC (with fallback to cached testnet-proofs.json)
+   * 8. Query live on-chain state from Soroban RPC (with fallback to cached testnet-proofs.json)
    */
   async getLiveOnChainStatus(deviceHashInput) {
     const proofs = loadTestnetProofs();

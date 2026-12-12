@@ -1,0 +1,11 @@
+.env
+.env.*
+.runtime-state.json
+apps/server/.runtime-state.json
+09_Private
+node_modules
+.git
+.github
+*.log
+*.tmp
+*.old

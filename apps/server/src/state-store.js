@@ -10,6 +10,9 @@ export const DEFAULT_STATE_FILE_PATH = path.resolve(
   '../.runtime-state.json'
 );
 
+/** Maximum number of signed webhook event IDs retained in persisted state. */
+export const MAX_WEBHOOK_IDS = 1000;
+
 function resolveStoreOptions(options = {}) {
   const enabled =
     options.persistState !== false && options.enabled !== false;
@@ -19,39 +22,101 @@ function resolveStoreOptions(options = {}) {
 
 /**
  * Load persisted runtime state from disk, merging cleanly over defaultFactory().
- * Falls back to defaultFactory() if persistence is disabled, file is missing, or JSON is invalid.
+ * Safely hydrates legacy .runtime-state.json files that lack processedWebhookIds
+ * or killSwitch fields.
  */
 export function loadPersistedState(defaultFactory, options = {}) {
   const baseState =
     typeof defaultFactory === 'function' ? defaultFactory() : { ...defaultFactory };
+  const baseWebhookIds = Array.isArray(baseState.processedWebhookIds)
+    ? baseState.processedWebhookIds.slice(-MAX_WEBHOOK_IDS)
+    : [];
+  const hydratedBase = {
+    ...baseState,
+    killSwitch: Boolean(baseState.killSwitch),
+    processedWebhookIds: baseWebhookIds,
+  };
+
   const { enabled, filePath } = resolveStoreOptions(options);
 
   if (!enabled || !filePath || !fs.existsSync(filePath)) {
-    return baseState;
+    return hydratedBase;
   }
 
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
     if (!raw || !raw.trim()) {
-      return baseState;
+      return hydratedBase;
     }
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return baseState;
+      return hydratedBase;
     }
+
+    const hydratedWebhookIds = Array.isArray(parsed.processedWebhookIds)
+      ? parsed.processedWebhookIds
+          .filter((id) => typeof id === 'string' && id.trim().length > 0)
+          .slice(-MAX_WEBHOOK_IDS)
+      : hydratedBase.processedWebhookIds;
+
     return {
-      ...baseState,
+      ...hydratedBase,
       ...parsed,
+      killSwitch: Boolean(parsed.killSwitch ?? hydratedBase.killSwitch),
+      processedWebhookIds: hydratedWebhookIds,
       treasuryPolicy: {
-        ...(baseState.treasuryPolicy || {}),
+        ...(hydratedBase.treasuryPolicy || {}),
         ...(parsed.treasuryPolicy && typeof parsed.treasuryPolicy === 'object'
           ? parsed.treasuryPolicy
           : {}),
       },
     };
   } catch {
-    return baseState;
+    return hydratedBase;
   }
+}
+
+/**
+ * Check whether a signed webhook event ID has already been processed.
+ * Pure read-only check — does not mutate state so failed deliveries can retry.
+ */
+export function isWebhookIdProcessed(state, id) {
+  if (!state || typeof state !== 'object' || !id) {
+    return false;
+  }
+  const normalizedId = String(id).trim();
+  if (!normalizedId) {
+    return false;
+  }
+  if (!Array.isArray(state.processedWebhookIds)) {
+    state.processedWebhookIds = [];
+    return false;
+  }
+  return state.processedWebhookIds.includes(normalizedId);
+}
+
+/**
+ * Record a signed webhook event ID as processed, capping the retained list
+ * at MAX_WEBHOOK_IDS (1000) and evicting the oldest entries first.
+ */
+export function markWebhookIdProcessed(state, id) {
+  if (!state || typeof state !== 'object' || !id) {
+    return false;
+  }
+  const normalizedId = String(id).trim();
+  if (!normalizedId) {
+    return false;
+  }
+  if (!Array.isArray(state.processedWebhookIds)) {
+    state.processedWebhookIds = [];
+  }
+  if (!state.processedWebhookIds.includes(normalizedId)) {
+    state.processedWebhookIds.push(normalizedId);
+    while (state.processedWebhookIds.length > MAX_WEBHOOK_IDS) {
+      state.processedWebhookIds.shift();
+    }
+  }
+  return true;
 }
 
 /**
@@ -84,30 +149,6 @@ export function savePersistedState(state, options = {}) {
     }
     throw err;
   }
-/** Maximum number of webhook IDs to retain in persisted state. */
-export const MAX_WEBHOOK_IDS = 1000;
-
-/**
- * Check if a webhook delivery ID has already been processed.
- * Returns true if the ID was already seen, false if it's new.
- */
-export function isWebhookIdProcessed(deviceHash, deliveryId, state) {
-  const ids = state.processedWebhookIds || [];
-  const key = `${deviceHash}:${deliveryId}`;
-  if (ids.includes(key)) {
-    return true;
-  }
-  ids.push(key);
-  return false;
-}
-
-/** Mark a webhook delivery ID as processed in the state. */
-export function markWebhookIdProcessed(deviceHash, deliveryId, state) {
-  const key = `${deviceHash}:${deliveryId}`;
-  if (!state.processedWebhookIds.includes(key)) {
-    state.processedWebhookIds.push(key);
-  }
-}
 }
 
 /**

@@ -2,16 +2,61 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, "feat/**" ]
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22.6.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.6.0"
+          cache: "npm"
+
       - name: Install dependencies
         run: npm ci
-      - name: Run verification suite
+
+      - name: Syntax check all JavaScript files
+        run: |
+          find apps packages -name '*.js' -not -path '*/node_modules/*' -print0 | xargs -0 -n1 node --check
+
+      - name: Scan for emojis and leaked Stellar secret keys
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            function walk(dir, out = []) {
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (e.name === "node_modules" || e.name === ".git") continue;
+                const p = path.join(dir, e.name);
+                if (e.isDirectory()) walk(p, out);
+                else if (/\.(js|html|css|ino|md)$/i.test(e.name)) out.push(p);
+              }
+              return out;
+            }
+            const files = [...walk("apps"), ...walk("packages"), "README.md"];
+            for (const f of files) {
+              const txt = fs.readFileSync(f, "utf8");
+              if (/\p{Extended_Pictographic}/u.test(txt)) {
+                console.error("Emoji found in", f);
+                process.exit(1);
+              }
+              if (/\bS[A-Z2-7]{55}\b/.test(txt)) {
+                console.error("Stellar secret key found in", f);
+                process.exit(1);
+              }
+            }
+            console.log("Scanned", files.length, "files: 0 emojis, 0 Stellar secrets.");
+          '
+
+      - name: Run full verification suite
         run: node packages/agent/scripts/verify-all.js

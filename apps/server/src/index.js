@@ -23,6 +23,9 @@ import {
   DecisionEngine,
   NoirService,
   PodReplayBuffer,
+  EscrowLock,
+  escrowLock,
+  assertPaymentsEnabled,
   CROP_KINETICS_LIBRARY,
   SETTLEMENT_ASSETS,
   DEFAULT_TREASURY_POLICY,
@@ -33,6 +36,8 @@ import {
   loadPersistedState,
   savePersistedState,
   resetPersistedState,
+  isWebhookIdProcessed,
+  markWebhookIdProcessed,
 } from './state-store.js';
 
 export { generateHardwareProof, verifyHardwareProof };
@@ -46,6 +51,7 @@ export async function transferTestnetXlmToConnectedWallet(
   amountXlm,
   memoText = 'AWITEN Pay'
 ) {
+  assertPaymentsEnabled();
   if (
     !destinationAddress ||
     typeof destinationAddress !== 'string' ||
@@ -124,14 +130,38 @@ export const noirService = new NoirService({
   contractSetKey: DEFAULT_PRIMARY_CONTRACT_SET,
 });
 
-const DEFAULT_WEBHOOK_SECRET =
-const DEFAULT_WEBHOOK_SECRET =
-  NODE_ENV === 'test'
-    ? process.env.VELO_WEBHOOK_SECRET || 'whsec_awiten_pay_dashboard_test_signing_secret'
-    : process.env.VELO_WEBHOOK_SECRET;
-  process.env.VELO_WEBHOOK_SECRET || (NODE_ENV !== 'production' && PAYMENTS_ENABLED !== 'true'
-    ? 'whsec_awiten_pay_testnet_signing_secret_2026'
-    : null);
+const TEST_FALLBACK_WEBHOOK_SECRET =
+  'whsec_awiten_pay_testnet_signing_secret_2026';
+
+function isExplicitWebhookTestMode() {
+  return (
+    process.env.NODE_ENV === 'test' ||
+    process.env.VELO_ALLOW_TEST_WEBHOOKS === 'true'
+  );
+}
+
+function resolveWebhookSecret() {
+  const configured = process.env.VELO_WEBHOOK_SECRET;
+  if (configured && configured.trim()) {
+    return configured.trim();
+  }
+  if (isExplicitWebhookTestMode()) {
+    return TEST_FALLBACK_WEBHOOK_SECRET;
+  }
+  return null;
+}
+
+function constantTimeTokenMatch(provided, expected) {
+  const providedDigest = crypto
+    .createHash('sha256')
+    .update(String(provided || ''))
+    .digest();
+  const expectedDigest = crypto
+    .createHash('sha256')
+    .update(String(expected || ''))
+    .digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
 
 function createInitialWorkflowState() {
   const proofs = loadTestnetProofs();
@@ -161,6 +191,8 @@ function createInitialWorkflowState() {
     buyerEscrowStatus: 'AWAITING_CHECKOUT',
     activeVeloSession: null,
     verifiedWebhooks: [],
+    processedWebhookIds: [],
+    killSwitch: false,
     nfcHandoffConfirmed: false,
     dualHardwareAttested: false,
     coopSettlementReceipt: null,
@@ -369,13 +401,14 @@ async function createVeloCheckoutSession({
  * verified by `Velo.webhooks.verify({ payload, signature, secret })`.
  */
 export function signVeloWebhookPayload(payloadString, secret) {
-  if (!secret) {
+  const effectiveSecret = secret || resolveWebhookSecret();
+  if (!effectiveSecret) {
     throw new Error('VELO_WEBHOOK_SECRET is not configured');
   }
   const timestamp = Math.floor(Date.now() / 1000);
   const signedMessage = `${timestamp}.${payloadString}`;
   const hmacHex = crypto
-    .createHmac('sha256', secret)
+    .createHmac('sha256', effectiveSecret)
     .update(signedMessage)
     .digest('hex');
   return `t=${timestamp},v1=${hmacHex}`;
@@ -383,13 +416,60 @@ export function signVeloWebhookPayload(payloadString, secret) {
 
 export function createApp(options = {}) {
   const app = express();
-app.set('escrowLock', escrowLock);
+  const activeEscrowLock = options.escrowLock || escrowLock;
+  const activeNoirService = options.noirService || noirService;
+  app.set('escrowLock', activeEscrowLock);
+  app.set('noirService', activeNoirService);
   const persistState = options.persistState !== false;
   const stateFilePath = options.stateFilePath;
   const storeOptions = { persistState, filePath: stateFilePath };
   workflowState = loadPersistedState(createInitialWorkflowState, storeOptions);
 
   const sseClients = new Set();
+  const killSwitchRateMap = new Map();
+  const KILL_SWITCH_RATE_WINDOW_MS = 60_000;
+  const KILL_SWITCH_RATE_MAX = 10;
+
+  const checkKillSwitchRateLimit = (req) => {
+    const now = Date.now();
+    const key = req.ip || req.socket?.remoteAddress || 'unknown';
+    const history = (killSwitchRateMap.get(key) || []).filter(
+      (ts) => now - ts < KILL_SWITCH_RATE_WINDOW_MS
+    );
+    if (history.length >= KILL_SWITCH_RATE_MAX) {
+      killSwitchRateMap.set(key, history);
+      return false;
+    }
+    history.push(now);
+    killSwitchRateMap.set(key, history);
+    return true;
+  };
+
+  const resolveRequestDeviceHash = (req) => {
+    const explicit = req?.body?.deviceHash || req?.query?.deviceHash;
+    if (explicit && typeof explicit === 'string' && explicit.trim()) {
+      return explicit.trim().toLowerCase();
+    }
+    const serial =
+      req?.body?.deviceSerial ||
+      VIAJERO_TRUCK_PRESETS[req?.body?.presetId || workflowState.currentPreset]
+        ?.deviceSerial ||
+      TRUCK_POD_DEVICE_SERIAL;
+    return computeDeviceHashHex(serial).toLowerCase();
+  };
+
+  const checkKillSwitchLocked = (res) => {
+    if (workflowState.killSwitch) {
+      res.status(423).json({
+        ok: false,
+        locked: true,
+        killSwitch: true,
+        error: 'Service locked: emergency kill switch is engaged',
+      });
+      return true;
+    }
+    return false;
+  };
   const persistStateSnapshot = () => {
     try {
       savePersistedState(workflowState, storeOptions);
@@ -423,20 +503,6 @@ app.set('escrowLock', escrowLock);
   // 1. RAW-BODY VELO WEBHOOK ENDPOINT (MUST BE REGISTERED BEFORE express.json)
   // ==========================================================================
   const handleVeloWebhook = async (req, res) => {
-/* Return 503 if webhook secret is missing in production */
-if (NODE_ENV !== 'test' && !process.env.VELO_WEBHOOK_SECRET) {
-  return res.status(503).json({ ok: false, error: 'VELO_WEBHOOK_SECRET missing in production' });
-}
-
-/* End secret check */
-/* Webhook delivery ID de-duplication */
-const deliveryId = req.headers['x-velo-delivery'] || req.headers['velo-delivery'] || `deliv_${Date.now()}`;
-const deliveryProcessed = await isWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
-if (deliveryProcessed) {
-  return res.status(200).json({ ok: true, duplicate: true });
-}
-markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
-/* End de-duplication */
     try {
       const requestedStatus = Number(req.query?.status);
       if (requestedStatus >= 400 && requestedStatus <= 599) {
@@ -448,13 +514,13 @@ markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
         });
       }
 
-      if (
-        req.path === '/api/webhook-tester' &&
-        !req.headers['x-velo-signature'] &&
-        !req.headers['velo-signature'] &&
-        !req.headers['x-signature'] &&
-        !req.headers['signature']
-      ) {
+      const signature =
+        req.headers['x-velo-signature'] ||
+        req.headers['velo-signature'] ||
+        req.headers['x-signature'] ||
+        req.headers['signature'];
+
+      if (req.path === '/api/webhook-tester' && !signature) {
         return res.status(200).json({
           ok: true,
           status: 200,
@@ -464,11 +530,14 @@ markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
         });
       }
 
-      const signature =
-        req.headers['x-velo-signature'] ||
-        req.headers['velo-signature'] ||
-        req.headers['x-signature'] ||
-        req.headers['signature'];
+      const secret = resolveWebhookSecret();
+      if (!secret) {
+        return res.status(503).json({
+          ok: false,
+          error: 'VELO_WEBHOOK_SECRET is not configured',
+        });
+      }
+
       const deliveryId =
         req.headers['x-velo-delivery'] ||
         req.headers['velo-delivery'] ||
@@ -481,20 +550,15 @@ markWebhookIdProcessed(deviceHash || 'unknown', deliveryId, workflowState);
               : JSON.stringify(req.body || {})
           );
       const rawBody = rawBodyBuffer.toString('utf8');
-      const secret = process.env.VELO_WEBHOOK_SECRET || DEFAULT_WEBHOOK_SECRET;
-const secret = NODE_ENV === 'test'
-      ? process.env.VELO_WEBHOOK_SECRET || 'whsec_awiten_pay_dashboard_test_signing_secret'
-      : process.env.VELO_WEBHOOK_SECRET;
 
       console.log(`[VELO WEBHOOK INCOMING] Path: ${req.path} Method: ${req.method} Time: ${new Date().toISOString()}`);
       console.log(`  Signature header:`, signature || '(none)');
-      console.log(`  Secret configured: ${secret?.slice(0, 10)}... (length: ${secret?.length})`);
       console.log(`  Raw Body:`, rawBody?.slice(0, 300));
 
       let verifiedEvent = null;
       let signatureVerified = false;
 
-      // 1. First attempt: Official Velo SDK verify
+      // 1. First attempt: Official Velo SDK HMAC-SHA256 verification
       try {
         verifiedEvent = await Velo.webhooks.verify({
           payload: rawBody,
@@ -506,7 +570,7 @@ const secret = NODE_ENV === 'test'
       } catch (err) {
         console.warn(`[VELO WEBHOOK SDK WARN] ${err?.message}`);
 
-        // 2. If the SDK threw after HMAC passed (e.g. strict schema validator on mock events):
+        // 2. If the SDK threw after HMAC passed (strict schema validator on mock events):
         if (err?.message?.startsWith('Invalid webhook event:')) {
           signatureVerified = true;
           try {
@@ -537,18 +601,12 @@ const secret = NODE_ENV === 'test'
           } catch (pErr) {
             console.error('[VELO WEBHOOK JSON PARSE ERROR]', pErr);
           }
-        } else {
-          // 3. Check if this is a Velo dashboard test ping/mock event:
+        } else if (!signature && isExplicitWebhookTestMode()) {
+          // 3. Unsigned dashboard-test fallback ONLY when explicit dev/test mode is enabled and no signature was supplied
           try {
             const parsed = JSON.parse(rawBody);
-            if (
-              parsed.test === true ||
-              parsed.id?.includes('mock') ||
-              parsed.paymentIntent?.id?.includes('mock') ||
-              parsed.type === 'payment.created' ||
-              parsed.type === 'payment.succeeded'
-            ) {
-              console.log(`[VELO WEBHOOK] Accepted dashboard test event (${parsed.type || 'test'}):`, parsed.id || parsed.paymentIntent?.id);
+            if (parsed.test === true) {
+              console.log(`[VELO WEBHOOK] Accepted unsigned dev/test event (${parsed.type || 'test'}):`, parsed.id || parsed.paymentIntent?.id);
               signatureVerified = true;
               verifiedEvent = {
                 version: parsed.version || '1',
@@ -579,7 +637,7 @@ const secret = NODE_ENV === 'test'
         }
 
         if (!signatureVerified || !verifiedEvent) {
-          console.error(`[VELO WEBHOOK REJECTED] Error: ${err?.message} Received sig: ${signature}`);
+          console.error(`[VELO WEBHOOK REJECTED] Error: ${err?.message}`);
           return res.status(400).json({
             ok: false,
             verified: false,
@@ -589,76 +647,108 @@ const secret = NODE_ENV === 'test'
         }
       }
 
-      // Update internal escrow and workflow states
-      if (verifiedEvent.type === 'payment.succeeded' || verifiedEvent.type === 'payment_access.activated' || verifiedEvent.type === 'payment.created') {
-        if (verifiedEvent.type === 'payment.succeeded' || verifiedEvent.test) {
-          workflowState.buyerEscrowStatus = 'LOCKED_PAID';
-          workflowState.stage = 'STAGE_4_BUYER_ESCROW_LOCKED';
-        }
-      }
+      // Deduplication and settlement strictly AFTER HMAC verification, inside EscrowLock,
+      // keyed on the signed verifiedEvent.id (never the unsigned delivery header).
+      const signedEventId = verifiedEvent.id;
+      const deviceHash = resolveRequestDeviceHash(req);
 
-      if (workflowState.activeVeloSession) {
-        if (verifiedEvent.type === 'payment.succeeded' || verifiedEvent.test) {
-          workflowState.activeVeloSession.status = 'paid';
+      return await activeEscrowLock.run(deviceHash, async () => {
+        if (checkKillSwitchLocked(res)) {
+          return undefined;
         }
-      } else {
-        workflowState.activeVeloSession = {
-          id: verifiedEvent.paymentIntent?.id || 'pi_awiten_bgt402_2560',
-          paymentIntentId:
-            verifiedEvent.paymentIntent?.id || 'pi_awiten_bgt402_2560',
+
+        if (signedEventId && isWebhookIdProcessed(workflowState, signedEventId)) {
+          return res.status(200).json({
+            ok: true,
+            duplicate: true,
+            eventId: signedEventId,
+          });
+        }
+
+        // Update internal escrow and workflow states
+        if (
+          verifiedEvent.type === 'payment.succeeded' ||
+          verifiedEvent.type === 'payment_access.activated' ||
+          verifiedEvent.type === 'payment.created'
+        ) {
+          if (verifiedEvent.type === 'payment.succeeded' || verifiedEvent.test) {
+            workflowState.buyerEscrowStatus = 'LOCKED_PAID';
+            workflowState.stage = 'STAGE_4_BUYER_ESCROW_LOCKED';
+          }
+        }
+
+        if (workflowState.activeVeloSession) {
+          if (verifiedEvent.type === 'payment.succeeded' || verifiedEvent.test) {
+            workflowState.activeVeloSession.status = 'paid';
+          }
+        } else {
+          workflowState.activeVeloSession = {
+            id: verifiedEvent.paymentIntent?.id || 'pi_awiten_bgt402_2560',
+            paymentIntentId:
+              verifiedEvent.paymentIntent?.id || 'pi_awiten_bgt402_2560',
+            amountXlm: verifiedEvent.paymentIntent?.amount || '25.60',
+            grossPhp: 256000,
+            pricePhpPerKg: 32.0,
+            buyerName:
+              verifiedEvent.paymentIntent?.merchantName ||
+              'Bulacan Food Dehydrator (Contracted Floor)',
+            hubName: 'Meycauayan Weighbridge Dock 3, Bulacan',
+            status: verifiedEvent.test
+              ? 'paid'
+              : verifiedEvent.paymentIntent?.status || 'paid',
+            createdAt: verifiedEvent.sentAt,
+          };
+        }
+
+        const webhookRecord = {
+          deliveryId: String(deliveryId),
+          eventId: signedEventId,
+          type: verifiedEvent.type,
+          paymentIntentId: verifiedEvent.paymentIntent?.id || null,
           amountXlm: verifiedEvent.paymentIntent?.amount || '25.60',
-          grossPhp: 256000,
-          pricePhpPerKg: 32.0,
-          buyerName:
-            verifiedEvent.paymentIntent?.merchantName ||
-            'Bulacan Food Dehydrator (Contracted Floor)',
-          hubName: 'Meycauayan Weighbridge Dock 3, Bulacan',
-          status: verifiedEvent.test ? 'paid' : (verifiedEvent.paymentIntent?.status || 'paid'),
-          createdAt: verifiedEvent.sentAt,
+          signatureHeader: signature
+            ? String(signature).slice(0, 42) + '...'
+            : '(test_bypass)',
+          verifiedAt: new Date().toISOString(),
         };
-      }
+        workflowState.verifiedWebhooks.unshift(webhookRecord);
 
-      const webhookRecord = {
-        deliveryId: String(deliveryId),
-        eventId: verifiedEvent.id,
-        type: verifiedEvent.type,
-        paymentIntentId: verifiedEvent.paymentIntent?.id || null,
-        amountXlm: verifiedEvent.paymentIntent?.amount || '25.60',
-        signatureHeader: signature ? (String(signature).slice(0, 42) + '...') : '(test_bypass)',
-        verifiedAt: new Date().toISOString(),
-      };
-      workflowState.verifiedWebhooks.unshift(webhookRecord);
+        workflowState.decisionHistory.unshift({
+          id: `log-webhook-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          stage: 'STAGE_4_VELO_WEBHOOK_VERIFIED',
+          actor: 'Velo.webhooks.verify (@carts1024/velo-sdk)',
+          summary: `Verified x-velo-signature for ${verifiedEvent.type} (${webhookRecord.paymentIntentId} · ${webhookRecord.amountXlm} XLM). Off-taker funds locked; Driver NFC Handoff unlocked.`,
+          txHash: null,
+          explorerUrl: null,
+        });
 
-      workflowState.decisionHistory.unshift({
-        id: `log-webhook-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        stage: 'STAGE_4_VELO_WEBHOOK_VERIFIED',
-        actor: 'Velo.webhooks.verify (@carts1024/velo-sdk)',
-        summary: `Verified x-velo-signature for ${verifiedEvent.type} (${webhookRecord.paymentIntentId} · ${webhookRecord.amountXlm} XLM). Off-taker funds locked; Driver NFC Handoff unlocked.`,
-        txHash: null,
-        explorerUrl: null,
-      });
+        appendTerminalLog(
+          'LIQUIDATE & ESCROW',
+          `Velo webhook verified for ${webhookRecord.paymentIntentId} (${webhookRecord.amountXlm} XLM · ${verifiedEvent.type}). Off-taker escrow confirmed locked.`
+        );
 
-      appendTerminalLog(
-        'LIQUIDATE & ESCROW',
-        `Velo webhook verified for ${webhookRecord.paymentIntentId} (${webhookRecord.amountXlm} XLM · ${verifiedEvent.type}). Off-taker escrow confirmed locked.`
-      );
-      persistStateSnapshot();
-      broadcastSse('webhook', {
-        buyerEscrowStatus: workflowState.buyerEscrowStatus,
-        webhookRecord,
-      });
+        // Mark signed event ID as processed ONLY after settlement succeeds
+        if (signedEventId) {
+          markWebhookIdProcessed(workflowState, signedEventId);
+        }
+        persistStateSnapshot();
+        broadcastSse('webhook', {
+          buyerEscrowStatus: workflowState.buyerEscrowStatus,
+          webhookRecord,
+        });
 
-      res.status(200).json({
-        ok: true,
-        verified: true,
-        event: verifiedEvent,
-        buyerEscrowStatus: workflowState.buyerEscrowStatus,
-        webhookRecord,
+        return res.status(200).json({
+          ok: true,
+          verified: true,
+          event: verifiedEvent,
+          buyerEscrowStatus: workflowState.buyerEscrowStatus,
+          webhookRecord,
+        });
       });
     } catch (err) {
       console.error('[VELO WEBHOOK FATAL ERROR]', err);
-      res.status(400).json({
+      return res.status(400).json({
         ok: false,
         verified: false,
         error: err?.message || 'Webhook processing failed',
@@ -821,62 +911,67 @@ const secret = NODE_ENV === 'test'
 
   // Client agent automated trigger for x402 challenge-response flow
   app.post('/api/agent/query-oracle', async (req, res) => {
+    const deviceHash = resolveRequestDeviceHash(req);
     try {
-      const contractSetKey =
-        req.body?.contractSetKey ||
-        workflowState.activeContractSet ||
-        DEFAULT_PRIMARY_CONTRACT_SET;
+      await activeEscrowLock.run(deviceHash, async () => {
+        if (checkKillSwitchLocked(res)) return;
 
-      const proofs = loadTestnetProofs();
-      const setProofs =
-        proofs?.contractSets?.[contractSetKey] ||
-        proofs?.contractSets?.SDK_DEFAULT_2026_10_07;
-      const cachedTx = setProofs?.transactions?.oracleQuery?.claimTxHash;
+        const contractSetKey =
+          req.body?.contractSetKey ||
+          workflowState.activeContractSet ||
+          DEFAULT_PRIMARY_CONTRACT_SET;
 
-      // Make initial unauthenticated request to trigger HTTP 402 challenge
-      const host = req.get('host') || '127.0.0.1:3001';
-      const proto = req.protocol || 'http';
-      const oracleUrl = `${proto}://${host}/api/x402/route-weather-oracle`;
+        const proofs = loadTestnetProofs();
+        const setProofs =
+          proofs?.contractSets?.[contractSetKey] ||
+          proofs?.contractSets?.SDK_DEFAULT_2026_10_07;
+        const cachedTx = setProofs?.transactions?.oracleQuery?.claimTxHash;
 
-      const challengeRes = await fetch(oracleUrl);
-      const challengeStatus = challengeRes.status;
+        // Make initial unauthenticated request to trigger HTTP 402 challenge
+        const host = req.get('host') || '127.0.0.1:3001';
+        const proto = req.protocol || 'http';
+        const oracleUrl = `${proto}://${host}/api/x402/route-weather-oracle`;
 
-      let paymentTx = cachedTx || '0aeae11c139d57eaa91473983df4f841e33be7af9888ff96e410d76f2a64e983';
+        const challengeRes = await fetch(oracleUrl);
+        const challengeStatus = challengeRes.status;
 
-      // Submit payment tx header to obtain 200 OK feed
-      const paidRes = await fetch(oracleUrl, {
-        headers: {
-          'x-noir-payment-tx': paymentTx,
-        },
-      });
-      const oracleData = await paidRes.json();
+        let paymentTx = cachedTx || '0aeae11c139d57eaa91473983df4f841e33be7af9888ff96e410d76f2a64e983';
 
-      workflowState.oracleQueried = true;
-      workflowState.stage = 'STAGE_2_X402_ORACLE';
-      workflowState.oracleQueryReceipt = setProofs?.transactions?.oracleQuery || {
-        purpose: 'x402 Traffic & Regional Weather Oracle Query (Hour 3.0)',
-        amountXlm: '1.00',
-        amountPhpEquivalent: 10000,
-        authorizeTxHash: paymentTx,
-        claimTxHash: paymentTx,
-      };
+        // Submit payment tx header to obtain 200 OK feed
+        const paidRes = await fetch(oracleUrl, {
+          headers: {
+            'x-noir-payment-tx': paymentTx,
+          },
+        });
+        const oracleData = await paidRes.json();
 
-      appendTerminalLog(
-        'PERCEIVE',
-        `Ingesting telemetry frame (Tc=34.2°C, RH=54%, VPD=2.47 kPa, Respiration=179 mW/kg). Intercepted HTTP 402 challenge -> Autonomously paid 1.00 XLM (${paymentTx.slice(0, 10)}...). Received: STALL_CONFIRMED (NLEX delay 3.5h, Bulacan Dock 3 ready).`
-      );
-      persistStateSnapshot();
-      broadcastSse('telemetry', {
-        stage: workflowState.stage,
-        oracleData,
-      });
+        workflowState.oracleQueried = true;
+        workflowState.stage = 'STAGE_2_X402_ORACLE';
+        workflowState.oracleQueryReceipt = setProofs?.transactions?.oracleQuery || {
+          purpose: 'x402 Traffic & Regional Weather Oracle Query (Hour 3.0)',
+          amountXlm: '1.00',
+          amountPhpEquivalent: 10000,
+          authorizeTxHash: paymentTx,
+          claimTxHash: paymentTx,
+        };
 
-      res.json({
-        ok: true,
-        challengeStatus,
-        oracleData,
-        paymentTx,
-        workflow: workflowState,
+        appendTerminalLog(
+          'PERCEIVE',
+          `Ingesting telemetry frame (Tc=34.2°C, RH=54%, VPD=2.47 kPa, Respiration=179 mW/kg). Intercepted HTTP 402 challenge -> Autonomously paid 1.00 XLM (${paymentTx.slice(0, 10)}...). Received: STALL_CONFIRMED (NLEX delay 3.5h, Bulacan Dock 3 ready).`
+        );
+        persistStateSnapshot();
+        broadcastSse('telemetry', {
+          stage: workflowState.stage,
+          oracleData,
+        });
+
+        res.json({
+          ok: true,
+          challengeStatus,
+          oracleData,
+          paymentTx,
+          workflow: workflowState,
+        });
       });
     } catch (err) {
       res.status(500).json({
@@ -1292,90 +1387,95 @@ const secret = NODE_ENV === 'test'
     });
   });
 
-  app.post('/api/agent/weighbridge-settle', (req, res) => {
+  app.post('/api/agent/weighbridge-settle', async (req, res) => {
+    const deviceHash = resolveRequestDeviceHash(req);
     try {
-      const body = req.body || {};
-      const numericCheck = {
-        manifestTonnageKg: body.manifestTonnageKg,
-        actualWeighbridgeKg: body.actualWeighbridgeKg,
-        pricePhpPerKg: body.pricePhpPerKg,
-        driverAdvancePhp: body.driverAdvancePhp,
-        feeRate: body.feeRate,
-      };
-      for (const [k, v] of Object.entries(numericCheck)) {
-        if (
-          v !== undefined &&
-          v !== null &&
-          v !== '' &&
-          (typeof v === 'boolean' || !Number.isFinite(Number(v)))
-        ) {
-          return res.status(400).json({
-            ok: false,
-            error: `Invalid numeric weighbridge field: ${k}`,
-          });
+      await activeEscrowLock.run(deviceHash, async () => {
+        if (checkKillSwitchLocked(res)) return;
+
+        const body = req.body || {};
+        const numericCheck = {
+          manifestTonnageKg: body.manifestTonnageKg,
+          actualWeighbridgeKg: body.actualWeighbridgeKg,
+          pricePhpPerKg: body.pricePhpPerKg,
+          driverAdvancePhp: body.driverAdvancePhp,
+          feeRate: body.feeRate,
+        };
+        for (const [k, v] of Object.entries(numericCheck)) {
+          if (
+            v !== undefined &&
+            v !== null &&
+            v !== '' &&
+            (typeof v === 'boolean' || !Number.isFinite(Number(v)))
+          ) {
+            return res.status(400).json({
+              ok: false,
+              error: `Invalid numeric weighbridge field: ${k}`,
+            });
+          }
         }
-      }
 
-      const manifestKg =
-        body.manifestTonnageKg !== undefined &&
-        body.manifestTonnageKg !== null &&
-        body.manifestTonnageKg !== ''
-          ? Number(body.manifestTonnageKg)
-          : workflowState.latestEvaluation?.economics?.tonnageKg || 8000;
-      const actualKg =
-        body.actualWeighbridgeKg !== undefined &&
-        body.actualWeighbridgeKg !== null &&
-        body.actualWeighbridgeKg !== ''
-          ? Number(body.actualWeighbridgeKg)
-          : manifestKg;
-      const unitPrice =
-        body.pricePhpPerKg !== undefined &&
-        body.pricePhpPerKg !== null &&
-        body.pricePhpPerKg !== ''
-          ? Number(body.pricePhpPerKg)
-          : workflowState.activeVeloSession?.pricePhpPerKg || 32.0;
-      const advancePhp =
-        body.driverAdvancePhp !== undefined &&
-        body.driverAdvancePhp !== null &&
-        body.driverAdvancePhp !== ''
-          ? Number(body.driverAdvancePhp)
-          : 6500;
-      const effFeeRate =
-        body.feeRate !== undefined &&
-        body.feeRate !== null &&
-        body.feeRate !== ''
-          ? Number(body.feeRate)
-          : 0.045;
+        const manifestKg =
+          body.manifestTonnageKg !== undefined &&
+          body.manifestTonnageKg !== null &&
+          body.manifestTonnageKg !== ''
+            ? Number(body.manifestTonnageKg)
+            : workflowState.latestEvaluation?.economics?.tonnageKg || 8000;
+        const actualKg =
+          body.actualWeighbridgeKg !== undefined &&
+          body.actualWeighbridgeKg !== null &&
+          body.actualWeighbridgeKg !== ''
+            ? Number(body.actualWeighbridgeKg)
+            : manifestKg;
+        const unitPrice =
+          body.pricePhpPerKg !== undefined &&
+          body.pricePhpPerKg !== null &&
+          body.pricePhpPerKg !== ''
+            ? Number(body.pricePhpPerKg)
+            : workflowState.activeVeloSession?.pricePhpPerKg || 32.0;
+        const advancePhp =
+          body.driverAdvancePhp !== undefined &&
+          body.driverAdvancePhp !== null &&
+          body.driverAdvancePhp !== ''
+            ? Number(body.driverAdvancePhp)
+            : 6500;
+        const effFeeRate =
+          body.feeRate !== undefined &&
+          body.feeRate !== null &&
+          body.feeRate !== ''
+            ? Number(body.feeRate)
+            : 0.045;
 
-      const weighbridgeSettlement = decisionEngine.computeWeighbridgeSettlement({
-        manifestTonnageKg: manifestKg,
-        actualWeighbridgeKg: actualKg,
-        pricePhpPerKg: unitPrice,
-        driverAdvancePhp: advancePhp,
-        feeRate: effFeeRate,
-        policy: workflowState.treasuryPolicy,
-      });
+        const weighbridgeSettlement = decisionEngine.computeWeighbridgeSettlement({
+          manifestTonnageKg: manifestKg,
+          actualWeighbridgeKg: actualKg,
+          pricePhpPerKg: unitPrice,
+          driverAdvancePhp: advancePhp,
+          feeRate: effFeeRate,
+          policy: workflowState.treasuryPolicy,
+        });
 
-      workflowState.coopSettlementReceipt = {
-        ...(workflowState.coopSettlementReceipt || {}),
-        weighbridgeSettlement,
-        netPayoutPhp: weighbridgeSettlement.netCoopPhp,
-        netPayoutXlm: weighbridgeSettlement.netCoopXlm,
-        clearingFeeXlm: weighbridgeSettlement.awitenFeeXlm,
-        clearingFeePhp: weighbridgeSettlement.awitenFeePhp,
-      };
+        workflowState.coopSettlementReceipt = {
+          ...(workflowState.coopSettlementReceipt || {}),
+          weighbridgeSettlement,
+          netPayoutPhp: weighbridgeSettlement.netCoopPhp,
+          netPayoutXlm: weighbridgeSettlement.netCoopXlm,
+          clearingFeeXlm: weighbridgeSettlement.awitenFeeXlm,
+          clearingFeePhp: weighbridgeSettlement.awitenFeePhp,
+        };
 
-      appendTerminalLog(
-        'UNWIND & SETTLE',
-        `Weighbridge settlement computed: ${weighbridgeSettlement.actualWeighbridgeKg}/${weighbridgeSettlement.manifestTonnageKg} kg (shrinkage ${weighbridgeSettlement.shrinkagePct}%, ${weighbridgeSettlement.status}) -> ${weighbridgeSettlement.netCoopXlm} XLM net.`
-      );
-      persistStateSnapshot();
-      broadcastSse('weighbridge_settle', { weighbridgeSettlement });
+        appendTerminalLog(
+          'UNWIND & SETTLE',
+          `Weighbridge settlement computed: ${weighbridgeSettlement.actualWeighbridgeKg}/${weighbridgeSettlement.manifestTonnageKg} kg (shrinkage ${weighbridgeSettlement.shrinkagePct}%, ${weighbridgeSettlement.status}) -> ${weighbridgeSettlement.netCoopXlm} XLM net.`
+        );
+        persistStateSnapshot();
+        broadcastSse('weighbridge_settle', { weighbridgeSettlement });
 
-      return res.json({
-        ok: true,
-        weighbridgeSettlement,
-        workflow: workflowState,
+        return res.json({
+          ok: true,
+          weighbridgeSettlement,
+          workflow: workflowState,
+        });
       });
     } catch (err) {
       return res.status(400).json({
@@ -1713,288 +1813,165 @@ const secret = NODE_ENV === 'test'
   // 5. AUTONOMOUS DIVERSION + DRIVER ADVANCE + VELO CHECKOUT + HARDWARE PROOF
   // ==========================================================================
   app.post('/api/agent/execute-diversion', async (req, res) => {
+    const deviceHash = resolveRequestDeviceHash(req);
     try {
-      const buyerName =
-        req.body?.buyerName || 'Bulacan Food Dehydrator (Contracted Floor)';
-      const hubName =
-        req.body?.hubName || 'Meycauayan Weighbridge Dock 3, Bulacan';
-      const pricePhpPerKg = Number(req.body?.pricePhpPerKg || 32.0);
-      const contractSetKey =
-        req.body?.contractSetKey ||
-        workflowState.activeContractSet ||
-        DEFAULT_PRIMARY_CONTRACT_SET;
+      await activeEscrowLock.run(deviceHash, async () => {
+        if (checkKillSwitchLocked(res)) return;
 
-      // Verify or generate hardware attestation for truck pod
-      const podProofHeader =
-        req.headers['x-hardware-proof'] || req.body?.hardwareProof;
-      let podProof;
-      if (podProofHeader) {
-        const payloadToVerify =
-          typeof podProofHeader === 'object' && podProofHeader.payload
-            ? podProofHeader.payload
-            : req.body?.payload ||
-              (req.headers['x-hardware-payload']
-                ? JSON.parse(req.headers['x-hardware-payload'])
-                : { hour: 4.5 });
-        const sigToVerify =
-          typeof podProofHeader === 'object' && podProofHeader.signature
-            ? podProofHeader.signature
-            : podProofHeader;
-        const verifyRes = verifyHardwareProof(
-          TRUCK_POD_DEVICE_SERIAL,
-          payloadToVerify,
-          sigToVerify
-        );
-        podProof = { ...verifyRes, raw: podProofHeader };
-      } else {
-        podProof = generateHardwareProof(TRUCK_POD_DEVICE_SERIAL, {
-          hour: 4.5,
-          tempC: 34.2,
-          vpd: 2.47,
-          action: 'EXECUTE_AUTONOMOUS_DIVERSION',
-        });
-      }
+        const buyerName =
+          req.body?.buyerName || 'Bulacan Food Dehydrator (Contracted Floor)';
+        const hubName =
+          req.body?.hubName || 'Meycauayan Weighbridge Dock 3, Bulacan';
+        const pricePhpPerKg = Number(req.body?.pricePhpPerKg || 32.0);
+        const contractSetKey =
+          req.body?.contractSetKey ||
+          workflowState.activeContractSet ||
+          DEFAULT_PRIMARY_CONTRACT_SET;
 
-      const proofs = loadTestnetProofs();
-      const setProofs =
-        proofs?.contractSets?.[contractSetKey] ||
-        proofs?.contractSets?.SDK_DEFAULT_2026_10_07;
-
-      // Check for connected Velo wallet address to disburse live 6.50 XLM
-      const walletAddress = req.body?.walletAddress;
-      let connectedWalletTransfer = null;
-      if (walletAddress && typeof walletAddress === 'string' && /^G[A-Z2-7]{55}$/.test(walletAddress)) {
-        try {
-          connectedWalletTransfer = await transferTestnetXlmToConnectedWallet(
-            walletAddress,
-            '6.50',
-            'AWITEN Fuel Adv'
+        // Verify or generate hardware attestation for truck pod
+        const podProofHeader =
+          req.headers['x-hardware-proof'] || req.body?.hardwareProof;
+        let podProof;
+        if (podProofHeader) {
+          const payloadToVerify =
+            typeof podProofHeader === 'object' && podProofHeader.payload
+              ? podProofHeader.payload
+              : req.body?.payload ||
+                (req.headers['x-hardware-payload']
+                  ? JSON.parse(req.headers['x-hardware-payload'])
+                  : { hour: 4.5 });
+          const sigToVerify =
+            typeof podProofHeader === 'object' && podProofHeader.signature
+              ? podProofHeader.signature
+              : podProofHeader;
+          const verifyRes = verifyHardwareProof(
+            TRUCK_POD_DEVICE_SERIAL,
+            payloadToVerify,
+            sigToVerify
           );
-        } catch (transferErr) {
-          console.warn('[execute-diversion] Connected wallet transfer warning:', transferErr?.message || transferErr);
-/* ==========================================================================
-   3d. AUTHENTICATED KILL SWITCH — revoke agent then defund escrow
-   ========================================================================== */
-  app.post('/api/agent/kill-switch', express.raw({ type: '*/*' }), async (req, res) => {
-    // 1. Check KILL_SWITCH_SECRET — fail closed in production
-    const killSwitchSecret = process.env.KILL_SWITCH_SECRET;
-    if (!killSwitchSecret) {
-      return res.status(503).json({ ok: false, error: 'Kill switch secret not configured' });
-    }
-
-    // 2. Constant-time bearer token verification
-    const authHeader = req.headers.authorization || req.headers.Authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({ ok: false, error: 'Missing or invalid bearer token' });
-    }
-    const providedToken = authHeader.substring('Bearer '.length);
-    const computedToken = crypto
-      .createHmac('sha256', killSwitchSecret)
-      .update('kill-switch-execution')
-      .digest('hex');
-    if (!crypto.timingSafeEqual(Buffer.from(providedToken), Buffer.from(computedToken))) {
-      return res.status(401).json({ ok: false, error: 'Invalid kill switch token' });
-    }
-
-    // 3. Execute kill switch via NoirService
-    const deviceHash = req.body?.deviceHash;
-    const amount = Number(req.body?.amount) || 150;
-
-    if (!deviceHash) {
-      return res.status(400).json({ ok: false, error: 'deviceHash required' });
-    }
-
-    const noirSvc = req.app.get('noirService');
-    let stepResults = { revoked: false, defunded: false };
-
-    try {
-      stepResults = await noirSvc.executeKillSwitch({ deviceHash, amount });
-    } catch (err) {
-      console.error('[KILL-SWITCH ERROR]', err);
-      return res.status(500).json({ ok: false, error: err?.message || 'Kill switch failed' });
-    }
-
-    // 4. Persist killSwitch: true in state store
-    const workflowState = req.app.get('workflowState');
-    if (workflowState) {
-      workflowState.killSwitch = true;
-      persistStateSnapshot();
-    }
-
-    // 5. Broadcast SSE
-    const broadcastSse = req.app.get('broadcastSse');
-    if (broadcastSse) {
-      broadcastSse('kill-switch', {
-        deviceHash,
-        amount,
-        stepResults,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    return res.json({
-      ok: true,
-      deviceHash,
-      amount,
-      stepResults,
-      executed: true,
-    });
-  });
-/* ==========================================================================
-   3c. KILL SWITCH — revoke agent then defund escrow, protected by EscrowLock
-   ========================================================================== */
-  app.post('/api/agent/kill-switch', express.raw({ type: '*/*' }), async (req, res) => {
-    try {
-      const deviceHash = req.body?.deviceHash || req.query?.deviceHash;
-      const amount = Number(req.body?.amount || 150);
-      if (!deviceHash) {
-        return res.status(400).json({ ok: false, error: 'deviceHash required' });
-      }
-
-      const lock = req.app.get('escrowLock');
-      if (!lock) {
-        return res.status(500).json({ ok: false, error: 'EscrowLock not configured' });
-      }
-
-      const result = await lock.run(deviceHash, async () => {
-// Check if kill switch is engaged
-if (workflowState && workflowState.killSwitch) {
-  return res.status(423).json({ ok: false, error: 'Service locked: kill switch engaged' });
-}
-
-/* Continue with diversion execution */
-        // Authorize via NoirService kill switch
-        const noirSvc = req.app.get('noirService');
-        if (noirSvc) {
-          await noirSvc.executeKillSwitch({ deviceHash, amount });
-        }
-
-        // Update workflow state
-        const workflowState = req.app.get('workflowState');
-        if (workflowState) {
-          workflowState.terminalLogs.unshift({
-            id: `kill-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            timestamp: new Date().toISOString(),
-            tag: 'KILL_SWITCH',
-            message: `Kill switch executed: revoked agent + defunded ${amount} XLM escrow for device ${deviceHash}`,
-          });
-          persistStateSnapshot();
-        }
-
-        // Broadcast SSE
-        const broadcastSse = req.app.get('broadcastSse');
-        if (broadcastSse) {
-          broadcastSse('kill-switch', {
-            deviceHash,
-            amount,
-            timestamp: new Date().toISOString(),
+          podProof = { ...verifyRes, raw: podProofHeader };
+        } else {
+          podProof = generateHardwareProof(TRUCK_POD_DEVICE_SERIAL, {
+            hour: 4.5,
+            tempC: 34.2,
+            vpd: 2.47,
+            action: 'EXECUTE_AUTONOMOUS_DIVERSION',
           });
         }
 
-        return { ok: true, deviceHash, amount, executed: true };
-      });
+        const proofs = loadTestnetProofs();
+        const setProofs =
+          proofs?.contractSets?.[contractSetKey] ||
+          proofs?.contractSets?.SDK_DEFAULT_2026_10_07;
 
-      return res.json(result);
-    } catch (err) {
-      console.error('[KILL-SWITCH ERROR]', err);
-      return res.status(500).json({ ok: false, error: err?.message || 'Kill switch failed' });
-    }
-  });
+        // Check for connected Velo wallet address to disburse live 6.50 XLM
+        const walletAddress = req.body?.walletAddress;
+        let connectedWalletTransfer = null;
+        if (walletAddress && typeof walletAddress === 'string' && /^G[A-Z2-7]{55}$/.test(walletAddress)) {
+          try {
+            connectedWalletTransfer = await transferTestnetXlmToConnectedWallet(
+              walletAddress,
+              '6.50',
+              'AWITEN Fuel Adv'
+            );
+          } catch (transferErr) {
+            console.warn('[execute-diversion] Connected wallet transfer warning:', transferErr?.message || transferErr);
+          }
         }
-      }
 
-      const rawDriverAdvance = setProofs?.transactions?.driverAdvance || {};
-      const driverAdvanceProof = {
-        purpose: 'Mang Ramon NLEX Toll & Diesel Diversion Advance (Hour 4.5)',
-        amountXlm: '6.50',
-        amountPhpEquivalent: 6500,
-        authorizeTxHash: rawDriverAdvance.authorizeTxHash || null,
-        authorizeExplorerUrl: rawDriverAdvance.authorizeExplorerUrl || null,
-        claimTxHash: connectedWalletTransfer?.txHash || rawDriverAdvance.claimTxHash || null,
-        claimExplorerUrl: connectedWalletTransfer?.explorerUrl || rawDriverAdvance.claimExplorerUrl || null,
-        ...(connectedWalletTransfer ? { connectedWalletTransfer } : {}),
-      };
-
-      const unwoundEscrowProof =
-        setProofs?.transactions?.defundEscrow ||
-        setProofs?.transactions?.unwindOriginalBuyerEscrow || {
-          purpose:
-            'Unwinding & Refunding Original Manila Wholesale Buyer Escrow on Diversion',
-          amountXlm: '36.00',
-          amountPhpEquivalent: 360000,
-          txHash: null,
-          explorerUrl: null,
+        const rawDriverAdvance = setProofs?.transactions?.driverAdvance || {};
+        const driverAdvanceProof = {
+          purpose: 'Mang Ramon NLEX Toll & Diesel Diversion Advance (Hour 4.5)',
+          amountXlm: '6.50',
+          amountPhpEquivalent: 6500,
+          authorizeTxHash: rawDriverAdvance.authorizeTxHash || null,
+          authorizeExplorerUrl: rawDriverAdvance.authorizeExplorerUrl || null,
+          claimTxHash: connectedWalletTransfer?.txHash || rawDriverAdvance.claimTxHash || null,
+          claimExplorerUrl: connectedWalletTransfer?.explorerUrl || rawDriverAdvance.claimExplorerUrl || null,
+          ...(connectedWalletTransfer ? { connectedWalletTransfer } : {}),
         };
 
-      const clearingFeeProof = setProofs?.transactions?.clearingFee || {
-        purpose:
-          'AWITEN Clearinghouse Protocol Fee (4.5% of Gross Floor Settlement)',
-        amountXlm: '1.15',
-        amountPhpEquivalent: 11520,
-        authorizeTxHash: null,
-        claimTxHash: null,
-      };
+        const unwoundEscrowProof =
+          setProofs?.transactions?.defundEscrow ||
+          setProofs?.transactions?.unwindOriginalBuyerEscrow || {
+            purpose:
+              'Unwinding & Refunding Original Manila Wholesale Buyer Escrow on Diversion',
+            amountXlm: '36.00',
+            amountPhpEquivalent: 360000,
+            txHash: null,
+            explorerUrl: null,
+          };
 
-      const veloSession = await createVeloCheckoutSession({
-        buyerName,
-        hubName,
-        pricePhpPerKg,
-        tonnageKg: 8000,
-      });
+        const clearingFeeProof = setProofs?.transactions?.clearingFee || {
+          purpose:
+            'AWITEN Clearinghouse Protocol Fee (4.5% of Gross Floor Settlement)',
+          amountXlm: '1.15',
+          amountPhpEquivalent: 11520,
+          authorizeTxHash: null,
+          claimTxHash: null,
+        };
 
-      workflowState.diversionExecuted = true;
-      workflowState.stage = 'STAGE_3_DIVERSION_EXECUTED';
-      workflowState.driverWalletBalanceXlm = '6.50';
-      workflowState.driverWalletBalancePhp = 6500;
-      workflowState.driverAdvanceReceipt = driverAdvanceProof;
-      workflowState.unwoundOriginalBuyerEscrow = unwoundEscrowProof;
-      workflowState.clearingFeeReceipt = clearingFeeProof;
-      workflowState.podHardwareProof = podProof;
-      workflowState.activeVeloSession = veloSession;
-      if (workflowState.buyerEscrowStatus === 'AWAITING_CHECKOUT') {
-        workflowState.buyerEscrowStatus = 'CHECKOUT_CREATED';
-      }
+        const veloSession = await createVeloCheckoutSession({
+          buyerName,
+          hubName,
+          pricePhpPerKg,
+          tonnageKg: 8000,
+        });
 
-      appendTerminalLog(
-        'REASON',
-        `Arrhenius RUL (1.5h) < ETA Manila (8.5h) | Economic Solver ΔEV = +₱117,980 > 0. Verified hardware proof from ${TRUCK_POD_DEVICE_SERIAL}.`
-      );
-      appendTerminalLog(
-        'SIGN & DISBURSE',
-        `Disbursing 6.50 XLM driver diversion fuel/toll advance via @noirx402/agent-sdk -> Mang Ramon (tx: ${driverAdvanceProof.claimTxHash?.slice(0, 10)}...). Unwound 36.00 XLM original buyer invoice escrow (tx: ${unwoundEscrowProof.txHash?.slice(0, 10)}...).`
-      );
-      appendTerminalLog(
-        'LIQUIDATE & ESCROW',
-        `Creating Velo Checkout Session 25.60 XLM floor price -> Bulacan Food Dehydrator (${veloSession.paymentIntentId}).`
-      );
+        workflowState.diversionExecuted = true;
+        workflowState.stage = 'STAGE_3_DIVERSION_EXECUTED';
+        workflowState.driverWalletBalanceXlm = '6.50';
+        workflowState.driverWalletBalancePhp = 6500;
+        workflowState.driverAdvanceReceipt = driverAdvanceProof;
+        workflowState.unwoundOriginalBuyerEscrow = unwoundEscrowProof;
+        workflowState.clearingFeeReceipt = clearingFeeProof;
+        workflowState.podHardwareProof = podProof;
+        workflowState.activeVeloSession = veloSession;
+        if (workflowState.buyerEscrowStatus === 'AWAITING_CHECKOUT') {
+          workflowState.buyerEscrowStatus = 'CHECKOUT_CREATED';
+        }
 
-      workflowState.decisionHistory.unshift({
-        id: `log-divert-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        stage: 'STAGE_3_AUTONOMOUS_DIVERSION',
-        actor: 'Noir payment_escrow + Velo Checkout SDK',
-        summary: `Disbursed +6.50 XLM (₱6,500) NLEX Toll & Diesel Advance to Mang Ramon, unwound 36.00 XLM original buyer escrow, and opened Velo Checkout Session (${veloSession.paymentIntentId} · ${veloSession.amountXlm} XLM) for ${buyerName}.`,
-        txHash:
-          driverAdvanceProof.claimTxHash || driverAdvanceProof.authorizeTxHash,
-        explorerUrl:
-          driverAdvanceProof.claimExplorerUrl ||
-          driverAdvanceProof.authorizeExplorerUrl,
-      });
-      persistStateSnapshot();
-      broadcastSse('diversion', {
-        veloSession,
-        driverAdvance: driverAdvanceProof,
-      });
+        appendTerminalLog(
+          'REASON',
+          `Arrhenius RUL (1.5h) < ETA Manila (8.5h) | Economic Solver ΔEV = +₱117,980 > 0. Verified hardware proof from ${TRUCK_POD_DEVICE_SERIAL}.`
+        );
+        appendTerminalLog(
+          'SIGN & DISBURSE',
+          `Disbursing 6.50 XLM driver diversion fuel/toll advance via @noirx402/agent-sdk -> Mang Ramon (tx: ${driverAdvanceProof.claimTxHash?.slice(0, 10)}...). Unwound 36.00 XLM original buyer invoice escrow (tx: ${unwoundEscrowProof.txHash?.slice(0, 10)}...).`
+        );
+        appendTerminalLog(
+          'LIQUIDATE & ESCROW',
+          `Creating Velo Checkout Session 25.60 XLM floor price -> Bulacan Food Dehydrator (${veloSession.paymentIntentId}).`
+        );
 
-      res.json({
-        ok: true,
-        connectedWalletTransfer,
-        driverAdvance: driverAdvanceProof,
-        veloSession,
-        unwoundOriginalBuyerEscrow: unwoundEscrowProof,
-        clearingFee: clearingFeeProof,
-        podHardwareProof: podProof,
-        workflow: workflowState,
+        workflowState.decisionHistory.unshift({
+          id: `log-divert-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          stage: 'STAGE_3_AUTONOMOUS_DIVERSION',
+          actor: 'Noir payment_escrow + Velo Checkout SDK',
+          summary: `Disbursed +6.50 XLM (₱6,500) NLEX Toll & Diesel Advance to Mang Ramon, unwound 36.00 XLM original buyer escrow, and opened Velo Checkout Session (${veloSession.paymentIntentId} · ${veloSession.amountXlm} XLM) for ${buyerName}.`,
+          txHash:
+            driverAdvanceProof.claimTxHash || driverAdvanceProof.authorizeTxHash,
+          explorerUrl:
+            driverAdvanceProof.claimExplorerUrl ||
+            driverAdvanceProof.authorizeExplorerUrl,
+        });
+        persistStateSnapshot();
+        broadcastSse('diversion', {
+          veloSession,
+          driverAdvance: driverAdvanceProof,
+        });
+
+        res.json({
+          ok: true,
+          connectedWalletTransfer,
+          driverAdvance: driverAdvanceProof,
+          veloSession,
+          unwoundOriginalBuyerEscrow: unwoundEscrowProof,
+          clearingFee: clearingFeeProof,
+          podHardwareProof: podProof,
+          workflow: workflowState,
+        });
       });
     } catch (err) {
       res.status(500).json({
@@ -2005,47 +1982,155 @@ if (workflowState && workflowState.killSwitch) {
   });
 
   // ==========================================================================
+  // 5b. AUTHENTICATED EMERGENCY KILL SWITCH (FAIL-CLOSED + ESCROW LOCK)
+  // ==========================================================================
+  app.post('/api/agent/kill-switch', async (req, res) => {
+    if (!checkKillSwitchRateLimit(req)) {
+      return res.status(429).json({
+        ok: false,
+        error: 'Too many kill-switch requests; retry later',
+      });
+    }
+
+    const killSwitchSecret = process.env.KILL_SWITCH_SECRET;
+    if (!killSwitchSecret || !killSwitchSecret.trim()) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Kill switch is not configured (KILL_SWITCH_SECRET unset)',
+      });
+    }
+
+    const authHeader = req.headers.authorization || '';
+    const headerToken = req.headers['x-kill-switch-token'];
+    let providedToken = null;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      providedToken = authHeader.slice('Bearer '.length).trim();
+    } else if (typeof headerToken === 'string' && headerToken.trim()) {
+      providedToken = headerToken.trim();
+    }
+
+    if (!providedToken || !constantTimeTokenMatch(providedToken, killSwitchSecret.trim())) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Unauthorized: invalid or missing kill switch token',
+      });
+    }
+
+    const deviceHash = resolveRequestDeviceHash(req);
+    const amount = req.body?.amount;
+
+    try {
+      return await activeEscrowLock.run(deviceHash, async () => {
+        workflowState.killSwitch = true;
+        appendTerminalLog(
+          'KILL_SWITCH',
+          `Emergency kill switch engaged for device ${deviceHash.slice(0, 12)}...`
+        );
+        persistStateSnapshot();
+
+        let killResult;
+        try {
+          killResult = await activeNoirService.executeKillSwitch({
+            deviceHash,
+            amount,
+          });
+        } catch (execErr) {
+          broadcastSse('kill-switch', {
+            engaged: true,
+            deviceHash,
+            ok: false,
+            error: execErr?.message || 'Kill switch execution error',
+            timestamp: new Date().toISOString(),
+          });
+          return res.status(500).json({
+            ok: false,
+            killSwitch: true,
+            deviceHash,
+            error: execErr?.message || 'Kill switch execution failed',
+          });
+        }
+
+        broadcastSse('kill-switch', {
+          engaged: true,
+          deviceHash,
+          ok: killResult.ok,
+          revoked: killResult.revoked,
+          defunded: killResult.defunded,
+          steps: killResult.steps,
+          timestamp: new Date().toISOString(),
+        });
+
+        if (!killResult.ok) {
+          return res.status(500).json({
+            ok: false,
+            killSwitch: true,
+            ...killResult,
+            error: 'Kill switch completed with partial step failure',
+          });
+        }
+
+        return res.status(200).json({
+          ok: true,
+          killSwitch: true,
+          ...killResult,
+        });
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        killSwitch: Boolean(workflowState.killSwitch),
+        error: err?.message || 'Kill switch failed',
+      });
+    }
+  });
+
+  // ==========================================================================
   // 6. CREATE VELO CHECKOUT SESSION FROM BROKER TERMINAL
   // ==========================================================================
   app.post('/api/velo/create-checkout', async (req, res) => {
+    const deviceHash = resolveRequestDeviceHash(req);
     try {
-      const buyerName =
-        req.body?.buyerName || 'Bulacan Food Dehydrator (Contracted Floor)';
-      const hubName =
-        req.body?.hubName || 'Meycauayan Weighbridge Dock 3, Bulacan';
-      const pricePhpPerKg = Number(req.body?.pricePhpPerKg || 32.0);
-      const tonnageKg = Number(
-        req.body?.tonnageKg || workflowState.latestEvaluation?.economics?.tonnageKg || 8000
-      );
+      await activeEscrowLock.run(deviceHash, async () => {
+        if (checkKillSwitchLocked(res)) return;
 
-      const veloSession = await createVeloCheckoutSession({
-        buyerName,
-        hubName,
-        pricePhpPerKg,
-        tonnageKg,
-      });
+        const buyerName =
+          req.body?.buyerName || 'Bulacan Food Dehydrator (Contracted Floor)';
+        const hubName =
+          req.body?.hubName || 'Meycauayan Weighbridge Dock 3, Bulacan';
+        const pricePhpPerKg = Number(req.body?.pricePhpPerKg || 32.0);
+        const tonnageKg = Number(
+          req.body?.tonnageKg || workflowState.latestEvaluation?.economics?.tonnageKg || 8000
+        );
 
-      workflowState.activeVeloSession = veloSession;
-      if (workflowState.buyerEscrowStatus === 'AWAITING_CHECKOUT') {
-        workflowState.buyerEscrowStatus = 'CHECKOUT_CREATED';
-      }
+        const veloSession = await createVeloCheckoutSession({
+          buyerName,
+          hubName,
+          pricePhpPerKg,
+          tonnageKg,
+        });
 
-      workflowState.decisionHistory.unshift({
-        id: `log-checkout-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        stage: 'STAGE_4_VELO_CHECKOUT_OPENED',
-        actor: 'Velo Checkout (@carts1024/velo-sdk)',
-        summary: `Created Velo Checkout Session ${veloSession.paymentIntentId} for ${buyerName} (${veloSession.amountXlm} XLM / ₱${veloSession.grossPhp.toLocaleString('en-US')}).`,
-        txHash: null,
-        explorerUrl: null,
-      });
-      persistStateSnapshot();
-      broadcastSse('diversion', { veloSession });
+        workflowState.activeVeloSession = veloSession;
+        if (workflowState.buyerEscrowStatus === 'AWAITING_CHECKOUT') {
+          workflowState.buyerEscrowStatus = 'CHECKOUT_CREATED';
+        }
 
-      res.json({
-        ok: true,
-        veloSession,
-        workflow: workflowState,
+        workflowState.decisionHistory.unshift({
+          id: `log-checkout-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          stage: 'STAGE_4_VELO_CHECKOUT_OPENED',
+          actor: 'Velo Checkout (@carts1024/velo-sdk)',
+          summary: `Created Velo Checkout Session ${veloSession.paymentIntentId} for ${buyerName} (${veloSession.amountXlm} XLM / ₱${veloSession.grossPhp.toLocaleString('en-US')}).`,
+          txHash: null,
+          explorerUrl: null,
+        });
+        persistStateSnapshot();
+        broadcastSse('diversion', { veloSession });
+
+        res.json({
+          ok: true,
+          veloSession,
+          workflow: workflowState,
+        });
       });
     } catch (err) {
       res.status(500).json({
@@ -2059,101 +2144,111 @@ if (workflowState && workflowState.killSwitch) {
   // 7. SIMULATE VERIFIED VELO WEBHOOK (HMAC-SHA256 SIGNED & VERIFIED VIA SDK)
   // ==========================================================================
   app.post('/api/velo/simulate-webhook', async (req, res) => {
+    const secret = resolveWebhookSecret();
+    if (!secret) {
+      return res.status(503).json({
+        ok: false,
+        error: 'VELO_WEBHOOK_SECRET is not configured',
+      });
+    }
+
+    const deviceHash = resolveRequestDeviceHash(req);
     try {
-      const session = workflowState.activeVeloSession || {
-        paymentIntentId: `pi_awiten_bgt402_${Date.now().toString().slice(-5)}`,
-        amountXlm: req.body?.amountXlm || '25.60',
-        buyerName:
-          req.body?.buyerName || 'Bulacan Food Dehydrator (Contracted Floor)',
-      };
+      await activeEscrowLock.run(deviceHash, async () => {
+        if (checkKillSwitchLocked(res)) return;
 
-      const nowIso = new Date().toISOString();
-      const payloadObj = {
-        version: '1',
-        id: `evt_velo_awiten_${Date.now()}`,
-        type: 'payment.succeeded',
-        test: true,
-        sentAt: nowIso,
-        project: {
-          id: 'proj_awiten_pay_01',
-          registryProjectId: 'awiten-pay-noir-velo-stellar',
-          name: 'AWITEN-Pay',
-          slug: 'awiten-pay',
-        },
-        paymentIntent: {
-          id: session.paymentIntentId,
-          amount: String(session.amountXlm || '25.60'),
-          asset: 'native',
-          merchantName: String(
-            session.buyerName || 'Bulacan Food Dehydrator (Contracted Floor)'
-          ),
+        const session = workflowState.activeVeloSession || {
+          paymentIntentId: `pi_awiten_bgt402_${Date.now().toString().slice(-5)}`,
+          amountXlm: req.body?.amountXlm || '25.60',
+          buyerName:
+            req.body?.buyerName || 'Bulacan Food Dehydrator (Contracted Floor)',
+        };
+
+        const nowIso = new Date().toISOString();
+        const payloadObj = {
+          version: '1',
+          id: `evt_velo_awiten_${Date.now()}`,
+          type: 'payment.succeeded',
+          test: true,
+          sentAt: nowIso,
+          project: {
+            id: 'proj_awiten_pay_01',
+            registryProjectId: 'awiten-pay-noir-velo-stellar',
+            name: 'AWITEN-Pay',
+            slug: 'awiten-pay',
+          },
+          paymentIntent: {
+            id: session.paymentIntentId,
+            amount: String(session.amountXlm || '25.60'),
+            asset: 'native',
+            merchantName: String(
+              session.buyerName || 'Bulacan Food Dehydrator (Contracted Floor)'
+            ),
+            status: 'paid',
+            createdAt: session.createdAt || nowIso,
+            updatedAt: nowIso,
+          },
+        };
+
+        const rawPayload = JSON.stringify(payloadObj);
+        const signature = signVeloWebhookPayload(rawPayload, secret);
+
+        const verifiedEvent = await Velo.webhooks.verify({
+          payload: rawPayload,
+          signature,
+          secret,
+        });
+
+        const proofs = loadTestnetProofs();
+        const setProofs =
+          proofs?.contractSets?.[workflowState.activeContractSet]?.transactions ||
+          proofs?.contractSets?.SDK_DEFAULT_2026_10_07?.transactions ||
+          {};
+
+        if (!workflowState.diversionExecuted) {
+          workflowState.diversionExecuted = true;
+          workflowState.driverWalletBalanceXlm = '6.50';
+          workflowState.driverWalletBalancePhp = 6500;
+          workflowState.driverAdvanceReceipt = setProofs.driverAdvance || null;
+        }
+
+        workflowState.buyerEscrowStatus = 'LOCKED_PAID';
+        workflowState.stage = 'STAGE_4_BUYER_ESCROW_LOCKED';
+        workflowState.activeVeloSession = {
+          ...session,
           status: 'paid',
-          createdAt: session.createdAt || nowIso,
-          updatedAt: nowIso,
-        },
-      };
-const secret = NODE_ENV === 'test'
-      ? process.env.VELO_WEBHOOK_SECRET || 'whsec_awiten_pay_dashboard_test_signing_secret'
-      : process.env.VELO_WEBHOOK_SECRET;
+        };
 
-      const rawPayload = JSON.stringify(payloadObj);
-      const secret = process.env.VELO_WEBHOOK_SECRET || DEFAULT_WEBHOOK_SECRET;
-      const signature = signVeloWebhookPayload(rawPayload, secret);
+        const webhookRecord = {
+          deliveryId: `deliv_sim_${Date.now()}`,
+          eventId: verifiedEvent.id,
+          type: verifiedEvent.type,
+          paymentIntentId: verifiedEvent.paymentIntent.id,
+          amountXlm: verifiedEvent.paymentIntent.amount,
+          signatureHeader: signature.slice(0, 42) + '...',
+          verifiedAt: new Date().toISOString(),
+        };
+        workflowState.verifiedWebhooks.unshift(webhookRecord);
+        markWebhookIdProcessed(workflowState, verifiedEvent.id);
 
-      const verifiedEvent = await Velo.webhooks.verify({
-        payload: rawPayload,
-        signature,
-        secret,
-      });
+        appendTerminalLog(
+          'LIQUIDATE & ESCROW',
+          `Verified x-velo-signature for ${verifiedEvent.paymentIntent.id} (${verifiedEvent.paymentIntent.amount} XLM). Buyer escrow locked; Driver NFC Handoff unlocked.`
+        );
+        persistStateSnapshot();
+        broadcastSse('webhook', {
+          buyerEscrowStatus: workflowState.buyerEscrowStatus,
+          webhookRecord,
+        });
 
-      const proofs = loadTestnetProofs();
-      const setProofs =
-        proofs?.contractSets?.[workflowState.activeContractSet]?.transactions ||
-        proofs?.contractSets?.SDK_DEFAULT_2026_10_07?.transactions ||
-        {};
-
-      if (!workflowState.diversionExecuted) {
-        workflowState.diversionExecuted = true;
-        workflowState.driverWalletBalanceXlm = '6.50';
-        workflowState.driverWalletBalancePhp = 6500;
-        workflowState.driverAdvanceReceipt = setProofs.driverAdvance || null;
-      }
-
-      workflowState.buyerEscrowStatus = 'LOCKED_PAID';
-      workflowState.stage = 'STAGE_4_BUYER_ESCROW_LOCKED';
-      workflowState.activeVeloSession = {
-        ...session,
-        status: 'paid',
-      };
-
-      const webhookRecord = {
-        deliveryId: `deliv_sim_${Date.now()}`,
-        eventId: verifiedEvent.id,
-        type: verifiedEvent.type,
-        paymentIntentId: verifiedEvent.paymentIntent.id,
-        amountXlm: verifiedEvent.paymentIntent.amount,
-        signatureHeader: signature.slice(0, 42) + '...',
-        verifiedAt: new Date().toISOString(),
-      };
-      workflowState.verifiedWebhooks.unshift(webhookRecord);
-
-      appendTerminalLog(
-        'LIQUIDATE & ESCROW',
-        `Verified x-velo-signature for ${verifiedEvent.paymentIntent.id} (${verifiedEvent.paymentIntent.amount} XLM). Buyer escrow locked; Driver NFC Handoff unlocked.`
-      );
-      persistStateSnapshot();
-      broadcastSse('webhook', {
-        buyerEscrowStatus: workflowState.buyerEscrowStatus,
-        webhookRecord,
-      });
-
-      res.json({
-        ok: true,
-        verified: true,
-        signature,
-        event: verifiedEvent,
-        webhookRecord,
-        workflow: workflowState,
+        res.json({
+          ok: true,
+          verified: true,
+          signature,
+          event: verifiedEvent,
+          webhookRecord,
+          workflow: workflowState,
+        });
       });
     } catch (err) {
       res.status(400).json({
@@ -2167,218 +2262,223 @@ const secret = NODE_ENV === 'test'
   // 8. CONFIRM NFC DOCK HANDOFF (DUAL HARDWARE ATTESTATION -> CO-OP SETTLEMENT)
   // ==========================================================================
   const handleConfirmHandoff = async (req, res) => {
+    const deviceHash = resolveRequestDeviceHash(req);
     try {
-      const truckSerial = req.body?.deviceSerial || TRUCK_POD_DEVICE_SERIAL;
-      const dockSerial = req.body?.dockSerial || DOCK_TERMINAL_DEVICE_SERIAL;
-      const contractSetKey =
-        req.body?.contractSetKey ||
-        workflowState.activeContractSet ||
-        DEFAULT_PRIMARY_CONTRACT_SET;
+      await activeEscrowLock.run(deviceHash, async () => {
+        if (checkKillSwitchLocked(res)) return;
 
-      const rawActualKg = req.body?.actualWeighbridgeKg;
-      const hasCustomWeighbridge =
-        rawActualKg !== undefined && rawActualKg !== null && rawActualKg !== '';
-      if (
-        hasCustomWeighbridge &&
-        (typeof rawActualKg === 'boolean' ||
-          !Number.isFinite(Number(rawActualKg)) ||
-          Number(rawActualKg) <= 0)
-      ) {
-        return res.status(400).json({
-          ok: false,
-          error: 'actualWeighbridgeKg must be a positive finite number',
-        });
-      }
+        const truckSerial = req.body?.deviceSerial || TRUCK_POD_DEVICE_SERIAL;
+        const dockSerial = req.body?.dockSerial || DOCK_TERMINAL_DEVICE_SERIAL;
+        const contractSetKey =
+          req.body?.contractSetKey ||
+          workflowState.activeContractSet ||
+          DEFAULT_PRIMARY_CONTRACT_SET;
 
-      const manifestKg = Number(
-        req.body?.manifestTonnageKg ||
-          workflowState.latestEvaluation?.economics?.tonnageKg ||
-          8000
-      );
-      const actualKg = hasCustomWeighbridge ? Number(rawActualKg) : manifestKg;
-      const unitPrice = Number(
-        req.body?.pricePhpPerKg ||
-          workflowState.activeVeloSession?.pricePhpPerKg ||
-          32.0
-      );
-
-      const weighbridgeSettlement = decisionEngine.computeWeighbridgeSettlement({
-        manifestTonnageKg: manifestKg,
-        actualWeighbridgeKg: actualKg,
-        pricePhpPerKg: unitPrice,
-        driverAdvancePhp: 6500,
-        feeRate: 0.045,
-        policy: workflowState.treasuryPolicy,
-      });
-
-      const isDefaultLegacySettlement =
-        (!hasCustomWeighbridge || actualKg === 8000) &&
-        manifestKg === 8000 &&
-        unitPrice === 32.0;
-
-      // Dual hardware attestation: verify both truck pod and drop-off terminal
-      const truckProof = generateHardwareProof(truckSerial, {
-        handoff: true,
-        hub: 'Meycauayan Dock 3',
-        timestamp: Date.now(),
-      });
-      const dockProof = generateHardwareProof(dockSerial, {
-        dockTerminalTap: true,
-        weighbridgeKg: weighbridgeSettlement.actualWeighbridgeKg,
-        qualityInspected: 'Grade 3 Processing Floor Accepted',
-        timestamp: Date.now(),
-      });
-
-      const truckVerified = verifyHardwareProof(
-        truckSerial,
-        truckProof.payload,
-        truckProof.signature
-      );
-      const dockVerified = verifyHardwareProof(
-        dockSerial,
-        dockProof.payload,
-        dockProof.signature
-      );
-
-      const proofs = loadTestnetProofs();
-      const setProofs =
-        proofs?.contractSets?.[contractSetKey] ||
-        proofs?.contractSets?.SDK_DEFAULT_2026_10_07;
-
-      const settledNetXlm = isDefaultLegacySettlement
-        ? '23.80'
-        : weighbridgeSettlement.netCoopXlm;
-      const settledNetPhp = isDefaultLegacySettlement
-        ? 237980
-        : weighbridgeSettlement.netCoopPhp;
-      const settledFeeXlm = isDefaultLegacySettlement
-        ? '1.15'
-        : weighbridgeSettlement.awitenFeeXlm;
-      const settledFeePhp = isDefaultLegacySettlement
-        ? 11520
-        : weighbridgeSettlement.awitenFeePhp;
-
-      // Check for connected Velo wallet address to disburse live XLM
-      const walletAddress = req.body?.walletAddress;
-      let connectedWalletTransfer = null;
-      if (walletAddress && typeof walletAddress === 'string' && /^G[A-Z2-7]{55}$/.test(walletAddress)) {
-        try {
-          connectedWalletTransfer = await transferTestnetXlmToConnectedWallet(
-            walletAddress,
-            settledNetXlm,
-            'AWITEN Co-op Payout'
-          );
-        } catch (transferErr) {
-          console.warn('[confirm-handoff] Connected wallet transfer warning:', transferErr?.message || transferErr);
+        const rawActualKg = req.body?.actualWeighbridgeKg;
+        const hasCustomWeighbridge =
+          rawActualKg !== undefined && rawActualKg !== null && rawActualKg !== '';
+        if (
+          hasCustomWeighbridge &&
+          (typeof rawActualKg === 'boolean' ||
+            !Number.isFinite(Number(rawActualKg)) ||
+            Number(rawActualKg) <= 0)
+        ) {
+          return res.status(400).json({
+            ok: false,
+            error: 'actualWeighbridgeKg must be a positive finite number',
+          });
         }
-      }
 
-      const rawCoopSettlement = setProofs?.transactions?.coopSettlement || {};
-      const coopSettlementProof = {
-        purpose: 'Benguet Highland Co-op Net Rescue Payout on NFC Dock Tap (Hour 5.2)',
-        amountXlm: settledNetXlm,
-        amountPhpEquivalent: settledNetPhp,
-        authorizeTxHash: rawCoopSettlement.authorizeTxHash || null,
-        authorizeExplorerUrl: rawCoopSettlement.authorizeExplorerUrl || null,
-        claimTxHash: connectedWalletTransfer?.txHash || rawCoopSettlement.claimTxHash || null,
-        claimExplorerUrl: connectedWalletTransfer?.explorerUrl || rawCoopSettlement.claimExplorerUrl || null,
-        ...(connectedWalletTransfer ? { connectedWalletTransfer } : {}),
-      };
+        const manifestKg = Number(
+          req.body?.manifestTonnageKg ||
+            workflowState.latestEvaluation?.economics?.tonnageKg ||
+            8000
+        );
+        const actualKg = hasCustomWeighbridge ? Number(rawActualKg) : manifestKg;
+        const unitPrice = Number(
+          req.body?.pricePhpPerKg ||
+            workflowState.activeVeloSession?.pricePhpPerKg ||
+            32.0
+        );
 
-      const clearingFeeProof = setProofs?.transactions?.clearingFee || {
-        purpose: 'AWITEN Clearinghouse Protocol Fee (4.5% of Gross Floor Settlement)',
-        amountXlm: settledFeeXlm,
-        amountPhpEquivalent: settledFeePhp,
-        authorizeTxHash: null,
-        claimTxHash: null,
-      };
+        const weighbridgeSettlement = decisionEngine.computeWeighbridgeSettlement({
+          manifestTonnageKg: manifestKg,
+          actualWeighbridgeKg: actualKg,
+          pricePhpPerKg: unitPrice,
+          driverAdvancePhp: 6500,
+          feeRate: 0.045,
+          policy: workflowState.treasuryPolicy,
+        });
 
-      const unwoundEscrowProof =
-        setProofs?.transactions?.defundEscrow ||
-        setProofs?.transactions?.unwindOriginalBuyerEscrow || {
-          purpose:
-            'Unwinding & Refunding Original Manila Wholesale Buyer Escrow on Diversion',
-          amountXlm: '36.00',
-          amountPhpEquivalent: 360000,
-          txHash: null,
+        const isDefaultLegacySettlement =
+          (!hasCustomWeighbridge || actualKg === 8000) &&
+          manifestKg === 8000 &&
+          unitPrice === 32.0;
+
+        // Dual hardware attestation: verify both truck pod and drop-off terminal
+        const truckProof = generateHardwareProof(truckSerial, {
+          handoff: true,
+          hub: 'Meycauayan Dock 3',
+          timestamp: Date.now(),
+        });
+        const dockProof = generateHardwareProof(dockSerial, {
+          dockTerminalTap: true,
+          weighbridgeKg: weighbridgeSettlement.actualWeighbridgeKg,
+          qualityInspected: 'Grade 3 Processing Floor Accepted',
+          timestamp: Date.now(),
+        });
+
+        const truckVerified = verifyHardwareProof(
+          truckSerial,
+          truckProof.payload,
+          truckProof.signature
+        );
+        const dockVerified = verifyHardwareProof(
+          dockSerial,
+          dockProof.payload,
+          dockProof.signature
+        );
+
+        const proofs = loadTestnetProofs();
+        const setProofs =
+          proofs?.contractSets?.[contractSetKey] ||
+          proofs?.contractSets?.SDK_DEFAULT_2026_10_07;
+
+        const settledNetXlm = isDefaultLegacySettlement
+          ? '23.80'
+          : weighbridgeSettlement.netCoopXlm;
+        const settledNetPhp = isDefaultLegacySettlement
+          ? 237980
+          : weighbridgeSettlement.netCoopPhp;
+        const settledFeeXlm = isDefaultLegacySettlement
+          ? '1.15'
+          : weighbridgeSettlement.awitenFeeXlm;
+        const settledFeePhp = isDefaultLegacySettlement
+          ? 11520
+          : weighbridgeSettlement.awitenFeePhp;
+
+        // Check for connected Velo wallet address to disburse live XLM
+        const walletAddress = req.body?.walletAddress;
+        let connectedWalletTransfer = null;
+        if (walletAddress && typeof walletAddress === 'string' && /^G[A-Z2-7]{55}$/.test(walletAddress)) {
+          try {
+            connectedWalletTransfer = await transferTestnetXlmToConnectedWallet(
+              walletAddress,
+              settledNetXlm,
+              'AWITEN Co-op Payout'
+            );
+          } catch (transferErr) {
+            console.warn('[confirm-handoff] Connected wallet transfer warning:', transferErr?.message || transferErr);
+          }
+        }
+
+        const rawCoopSettlement = setProofs?.transactions?.coopSettlement || {};
+        const coopSettlementProof = {
+          purpose: 'Benguet Highland Co-op Net Rescue Payout on NFC Dock Tap (Hour 5.2)',
+          amountXlm: settledNetXlm,
+          amountPhpEquivalent: settledNetPhp,
+          authorizeTxHash: rawCoopSettlement.authorizeTxHash || null,
+          authorizeExplorerUrl: rawCoopSettlement.authorizeExplorerUrl || null,
+          claimTxHash: connectedWalletTransfer?.txHash || rawCoopSettlement.claimTxHash || null,
+          claimExplorerUrl: connectedWalletTransfer?.explorerUrl || rawCoopSettlement.claimExplorerUrl || null,
+          ...(connectedWalletTransfer ? { connectedWalletTransfer } : {}),
         };
 
-      if (!workflowState.diversionExecuted) {
-        workflowState.diversionExecuted = true;
-        workflowState.driverWalletBalanceXlm = '6.50';
-        workflowState.driverWalletBalancePhp = 6500;
-        workflowState.driverAdvanceReceipt =
-          setProofs?.transactions?.driverAdvance || null;
-      }
-      if (workflowState.buyerEscrowStatus !== 'LOCKED_PAID') {
-        workflowState.buyerEscrowStatus = 'LOCKED_PAID';
-      }
+        const clearingFeeProof = setProofs?.transactions?.clearingFee || {
+          purpose: 'AWITEN Clearinghouse Protocol Fee (4.5% of Gross Floor Settlement)',
+          amountXlm: settledFeeXlm,
+          amountPhpEquivalent: settledFeePhp,
+          authorizeTxHash: null,
+          claimTxHash: null,
+        };
 
-      workflowState.nfcHandoffConfirmed = true;
-      workflowState.stage = 'STAGE_5_SETTLED_ON_CHAIN';
-      workflowState.dualHardwareAttested = true;
-      workflowState.coopSettlementReceipt = {
-        ...coopSettlementProof,
-        deviceSerial: truckSerial,
-        deviceHash: computeDeviceHashHex(truckSerial),
-        dockSerial,
-        dockHash: computeDeviceHashHex(dockSerial),
-        coopPublicKey: proofs?.accounts?.coopMerchantPublicKey || null,
-        netPayoutPhp: settledNetPhp,
-        netPayoutXlm: settledNetXlm,
-        clearingFeeXlm: settledFeeXlm,
-        clearingFeePhp: settledFeePhp,
-        unwoundManilaEscrowXlm: '36.00',
-        unwoundManilaEscrowPhp: 360000,
-        netSavedVsManilaPhp: Math.max(0, settledNetPhp - 120000),
-        weighbridgeSettlement,
-        confirmedAt: new Date().toISOString(),
-      };
+        const unwoundEscrowProof =
+          setProofs?.transactions?.defundEscrow ||
+          setProofs?.transactions?.unwindOriginalBuyerEscrow || {
+            purpose:
+              'Unwinding & Refunding Original Manila Wholesale Buyer Escrow on Diversion',
+            amountXlm: '36.00',
+            amountPhpEquivalent: 360000,
+            txHash: null,
+          };
 
-      appendTerminalLog(
-        'UNWIND & SETTLE',
-        `Verifying webhook & dual hardware proofs (${truckSerial} + ${dockSerial}, weighbridge ${weighbridgeSettlement.actualWeighbridgeKg} kg) -> Unwinding 36.00 XLM original buyer escrow, releasing ${settledNetXlm} XLM net to Co-op, ${settledFeeXlm} XLM fee.`
-      );
+        if (!workflowState.diversionExecuted) {
+          workflowState.diversionExecuted = true;
+          workflowState.driverWalletBalanceXlm = '6.50';
+          workflowState.driverWalletBalancePhp = 6500;
+          workflowState.driverAdvanceReceipt =
+            setProofs?.transactions?.driverAdvance || null;
+        }
+        if (workflowState.buyerEscrowStatus !== 'LOCKED_PAID') {
+          workflowState.buyerEscrowStatus = 'LOCKED_PAID';
+        }
 
-      workflowState.decisionHistory.unshift({
-        id: `log-handoff-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        stage: 'STAGE_5_NFC_HANDOFF_AND_ESCROW_SETTLEMENT',
-        actor: 'Viajero NFC Pod (device_registry) + Noir payment_escrow',
-        summary: `Dual hardware attestation verified (${truckSerial} + ${dockSerial}). Released ${settledNetXlm} XLM (₱${settledNetPhp.toLocaleString('en-US')} net) to Benguet Co-op and unwound 36.00 XLM original buyer escrow.`,
-        txHash:
-          coopSettlementProof.claimTxHash ||
-          coopSettlementProof.authorizeTxHash,
-        explorerUrl:
-          coopSettlementProof.claimExplorerUrl ||
-          coopSettlementProof.authorizeExplorerUrl,
-      });
-      persistStateSnapshot();
-      broadcastSse('handoff', {
-        receipt: workflowState.coopSettlementReceipt,
-        weighbridgeSettlement,
-      });
+        workflowState.nfcHandoffConfirmed = true;
+        workflowState.stage = 'STAGE_5_SETTLED_ON_CHAIN';
+        workflowState.dualHardwareAttested = true;
+        workflowState.coopSettlementReceipt = {
+          ...coopSettlementProof,
+          deviceSerial: truckSerial,
+          deviceHash: computeDeviceHashHex(truckSerial),
+          dockSerial,
+          dockHash: computeDeviceHashHex(dockSerial),
+          coopPublicKey: proofs?.accounts?.coopMerchantPublicKey || null,
+          netPayoutPhp: settledNetPhp,
+          netPayoutXlm: settledNetXlm,
+          clearingFeeXlm: settledFeeXlm,
+          clearingFeePhp: settledFeePhp,
+          unwoundManilaEscrowXlm: '36.00',
+          unwoundManilaEscrowPhp: 360000,
+          netSavedVsManilaPhp: Math.max(0, settledNetPhp - 120000),
+          weighbridgeSettlement,
+          confirmedAt: new Date().toISOString(),
+        };
 
-      res.json({
-        ok: true,
-        receipt: workflowState.coopSettlementReceipt,
-        weighbridgeSettlement,
-        clearingFee: clearingFeeProof,
-        unwoundOriginalBuyerEscrow: unwoundEscrowProof,
-        dualHardwareAttestation: {
-          verified: truckVerified.ok && dockVerified.ok,
-          truckPod: {
-            serial: truckSerial,
-            deviceHash: computeDeviceHashHex(truckSerial),
-            verified: truckVerified.ok,
+        appendTerminalLog(
+          'UNWIND & SETTLE',
+          `Verifying webhook & dual hardware proofs (${truckSerial} + ${dockSerial}, weighbridge ${weighbridgeSettlement.actualWeighbridgeKg} kg) -> Unwinding 36.00 XLM original buyer escrow, releasing ${settledNetXlm} XLM net to Co-op, ${settledFeeXlm} XLM fee.`
+        );
+
+        workflowState.decisionHistory.unshift({
+          id: `log-handoff-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          stage: 'STAGE_5_NFC_HANDOFF_AND_ESCROW_SETTLEMENT',
+          actor: 'Viajero NFC Pod (device_registry) + Noir payment_escrow',
+          summary: `Dual hardware attestation verified (${truckSerial} + ${dockSerial}). Released ${settledNetXlm} XLM (₱${settledNetPhp.toLocaleString('en-US')} net) to Benguet Co-op and unwound 36.00 XLM original buyer escrow.`,
+          txHash:
+            coopSettlementProof.claimTxHash ||
+            coopSettlementProof.authorizeTxHash,
+          explorerUrl:
+            coopSettlementProof.claimExplorerUrl ||
+            coopSettlementProof.authorizeExplorerUrl,
+        });
+        persistStateSnapshot();
+        broadcastSse('handoff', {
+          receipt: workflowState.coopSettlementReceipt,
+          weighbridgeSettlement,
+        });
+
+        res.json({
+          ok: true,
+          receipt: workflowState.coopSettlementReceipt,
+          weighbridgeSettlement,
+          clearingFee: clearingFeeProof,
+          unwoundOriginalBuyerEscrow: unwoundEscrowProof,
+          dualHardwareAttestation: {
+            verified: truckVerified.ok && dockVerified.ok,
+            truckPod: {
+              serial: truckSerial,
+              deviceHash: computeDeviceHashHex(truckSerial),
+              verified: truckVerified.ok,
+            },
+            dockTerminal: {
+              serial: dockSerial,
+              deviceHash: computeDeviceHashHex(dockSerial),
+              verified: dockVerified.ok,
+            },
           },
-          dockTerminal: {
-            serial: dockSerial,
-            deviceHash: computeDeviceHashHex(dockSerial),
-            verified: dockVerified.ok,
-          },
-        },
-        workflow: workflowState,
+          workflow: workflowState,
+        });
       });
     } catch (err) {
       res.status(500).json({
