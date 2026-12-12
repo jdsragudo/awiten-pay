@@ -1,7 +1,9 @@
 export { DecisionEngine } from './decision-engine.js';
 export { PodReplayBuffer } from './pod-replay-buffer.js';
+export { EscrowLock, escrowLock } from './escrow-lock.js';
 export {
   NoirService,
+  assertPaymentsEnabled,
   createNoirClient,
   computeDeviceHashHex,
   getNativeXlmSacAddress,
